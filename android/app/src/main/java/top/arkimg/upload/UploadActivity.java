@@ -362,7 +362,7 @@ public class UploadActivity extends Activity {
     }
 
     private void copyDiagnostics() {
-        String text = "Ark 上传 1.0.2\n" + title.getText() + "\n" + message.getText();
+        String text = "Ark 上传 1.0.3\n" + title.getText() + "\n" + message.getText();
         ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (manager != null) {
             manager.setPrimaryClip(ClipData.newPlainText("Ark Upload diagnostics", text));

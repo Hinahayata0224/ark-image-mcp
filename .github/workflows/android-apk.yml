@@ -36,9 +36,20 @@ jobs:
           ARK_KEY_ALIAS: ${{ secrets.ARK_KEY_ALIAS }}
         run: gradle -p android :app:assembleRelease --no-daemon --stacktrace
 
+      - name: Verify APK signature and alignment
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk
+          "$BT/zipalign" -c -v 4 android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Write SHA-256 checksum
+        run: sha256sum android/app/build/outputs/apk/release/app-release.apk > android/app/build/outputs/apk/release/app-release.apk.sha256
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ark-upload-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/release/app-release.apk.sha256
           if-no-files-found: error

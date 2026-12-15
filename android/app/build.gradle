@@ -13,8 +13,8 @@ android {
         applicationId "top.arkimg.upload"
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName "1.0.2"
+        versionCode 4
+        versionName "1.0.3"
     }
 
     signingConfigs {
@@ -25,6 +25,9 @@ android {
                 keyAlias System.getenv("ARK_KEY_ALIAS") ?: "arkupload"
                 keyPassword System.getenv("ARK_KEYSTORE_PASSWORD")
                 storeType "PKCS12"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

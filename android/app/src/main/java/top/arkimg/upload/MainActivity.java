@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
         root.addView(Ui.text(this,
                 "选择图片上传，或从相册把图片分享到本应用。上传后可以直接在对话里使用最新上传的图片。",
                 13, "#8B93A3", false, 0, 6));
-        root.addView(Ui.text(this, "版本 1.0.2", 12, "#5F6B80", false, 0, 18));
+        root.addView(Ui.text(this, "版本 1.0.3", 12, "#5F6B80", false, 0, 18));
 
         root.addView(Ui.text(this, "服务器地址", 13, "#8B93A3", false, 0, 4));
         serverInput = Ui.input(this, "https://mcp.arkimg.top", "",
