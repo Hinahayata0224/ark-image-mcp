@@ -16,8 +16,9 @@ from .config import logger
 _JOBS: dict = {}
 
 _JOB_HINT = (
-    "Running as a background job: poll ark_job_status(job_id, wait_seconds=8) "
-    "until status is 'ok' or 'error'. Its `result` field is the tool's normal output."
+    "Running as a background job: poll ark_job_status(job_id, wait_seconds=25) — one long "
+    "poll is cheaper than many short ones — until status is 'ok' or 'error'. Its `result` "
+    "field is the tool's normal output."
 )
 
 
@@ -77,7 +78,7 @@ def maybe_defer(tool_name: str, fn, kwargs: dict, hint: str = _JOB_HINT):
     return _spawn_job(tool_name, fn, kwargs, hint)
 
 
-def job_status(job_id: str, wait_seconds: int = 0) -> dict:
+def job_status(job_id: str, wait_seconds: int = 25) -> dict:
     job = _JOBS.get((job_id or "").strip())
     if job is None:
         return {"ok": False, "error_type": "invalid_argument",

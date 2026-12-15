@@ -165,18 +165,24 @@ degrade fidelity.
 
 ### Jobs, uploads and display
 
-- `ark_job_status(job_id, wait_seconds=0)` — over HTTP, `generate_image` and `inspect_image`
-  return `{"ok": true, "job_id": "...", "status": "running"}` immediately; poll with
-  `wait_seconds=8` (capped) until `status` is `"ok"` or `"error"`. On `"ok"`, `result` is the
-  normal tool output; on `"error"` read `error` and `result`. Stdio calls do not defer.
+- `ark_job_status(job_id, wait_seconds=25)` — over HTTP, `generate_image` and `inspect_image`
+  return `{"ok": true, "job_id": "...", "status": "running"}` immediately; poll with one long
+  `wait_seconds=25` call (the default and the HTTP cap) until `status` is `"ok"` or `"error"`.
+  On `"ok"`, `result` is the normal tool output; on `"error"` read `error` and `result`.
+  Stdio calls do not defer. (25 s fits under Chatbox's ~40 s idle cutoff and cuts 70 s vision
+  jobs from ~9 polls to ~3.)
 - `ark_upload_image(data, filename?, upload_id?, index?, total?)` — base64 upload over MCP.
   For large images send slices with the same `upload_id`, increasing `index`, `total=N`;
   intermediate replies are `{"ok": true, "pending": true, "received": n}` and the final reply
-  returns `{"ok": true, "path": ...}`. Pass that path inside `images`.
-- `ark_recent_uploads(limit=5)` — newest uploads, used after the browser upload page.
-- `ark_show_image(image, max_dim=1024, mode="markdown")` — `markdown` uploads a chat-sized copy
-  through the configured image host and returns `![image](...)`; repeat it in the reply.
-  `mode="block"` returns a native MCP image block — never use it with Chatbox.
+  returns `{"ok": true, "ref": "upload:..."}`. Pass that ref inside `images` — refs are
+  server-side handles and are **not** filesystem paths (passing them to workspace/file tools
+  will fail; use them only with `ark_*` image inputs).
+- `ark_recent_uploads(limit=5)` — newest uploads with opaque `ref` values, used after the browser
+  upload page.
+- `ark_show_image(image, max_dim=1024)` — uploads a chat-sized copy through the configured image
+  host and returns `![image](...)`; repeat it in the reply. `image` can be an upload ref, a
+  server path or an http(s) URL. There is no base64 block mode anymore (Chatbox truncated it);
+  native-image hosts already get generated images inline.
 
 On stdio, generation results already include the generated image as an MCP image content block
 (disable with `ARK_INLINE_IMAGES=0`). Over HTTP the result is a deferred job (JSON), so
@@ -232,7 +238,7 @@ inside a job now yields job `status: "error"` with `result` still present.
 | `ARK_INPUT_DIR` | temp dir | Where uploads are written |
 | `ARK_MAX_UPLOAD_MB` | `25` | Max `/upload` body size |
 | `ARK_ORIGIN_PROTECTION` | `0` | `1` enables FastMCP's Host/Origin guard |
-| `ARK_JOB_POLL_MAX` | `8` | HTTP job poll cap (seconds) |
+| `ARK_JOB_POLL_MAX` | `25` | HTTP job poll cap (seconds) |
 | `ARK_UPLOAD_PROVIDER` | *(off)* | `aliyun`, `cloudinary` or `smms` |
 | `ARK_CLOUDINARY_PRESET` / `ARK_CLOUDINARY_CLOUD` | — | Cloudinary unsigned upload preset / cloud |
 | `ARK_SMMS_TOKEN` | — | SM.MS v2 token |
@@ -295,24 +301,29 @@ job handle in milliseconds:
 ```text
 generate_image(...) -> {"ok": true, "job_id": "b3d01b45201c4f4e", "status": "running", "tool": "generate_image", "hint": "..."}
 
-ark_job_status(job_id="b3d01b45201c4f4e", wait_seconds=8)
-  -> {"ok": true, "status": "running", "elapsed": 9.2, "hint": "..."}          # repeat
+ark_job_status(job_id="b3d01b45201c4f4e", wait_seconds=25)
+  -> {"ok": true, "status": "running", "elapsed": 26.0, "hint": "..."}         # repeat
   -> {"ok": true, "status": "ok", "result": {"ok": true, "files": [...], "markdown": [...]}}
   -> {"ok": true, "status": "error", "error": "...", "result": {...}}
 ```
 
-`wait_seconds` is capped at 8 s over HTTP (60 s over stdio/background use). Finished jobs are
-kept for an hour (at most 32). Job state is in-process: run one server worker (the intended
-one-machine setup). There is no `ark_start_job`/`ark_start_pipeline` anymore — a complex flow
-is just several tool calls, and verification is one `inspect_image` call.
+`wait_seconds` defaults to 25 s and is capped at 25 s over HTTP (60 s over stdio/background use).
+Finished jobs are kept for an hour (at most 32). Job state is in-process: run one server worker
+(the intended one-machine setup). There is no `ark_start_job`/`ark_start_pipeline` anymore — a
+complex flow is just several tool calls, and verification is one `inspect_image` call.
+Put every sub-question into that one vision call: vision calls take 30–70 s, so a follow-up
+question is expensive. (The server instructions and tool descriptions say this too; the model
+should not need a separate system prompt.)
 
 ### Images that only exist on the client
 
 0. **Browser upload page (best for phones)** — open
    `https://your-host/upload?token=<ARK_UPLOAD_TOKEN>` in the phone's browser and pick the
    photo. The page posts it directly (no base64 in the conversation), shows the resulting
-   path with a copy button and lists recent uploads. Then call `ark_recent_uploads()` and pass
-   `files[0].path` inside the `images` list. This is the flow the server instructions suggest
+   opaque ref (e.g. `upload:input_ab12.jpg`) with a copy button and lists recent uploads. Then
+   call `ark_recent_uploads()` and pass `files[0].ref` inside the `images` list. Refs are
+   server-side handles, not filesystem paths; they work only with `ark_*` tools (do not try to
+   open/copy them with workspace/file tools). This is the flow the server instructions suggest
    first.
 
    **Install it as an app (Android) to skip the browser entirely:** the page is a PWA. In
@@ -320,7 +331,7 @@ is just several tool calls, and verification is one `inspect_image` call.
    Android share sheet lists **上传图片**: from the gallery pick a photo → Share → 上传图片 —
    the photo is posted to `POST /share`, saved in the input directory, and the page opens on
    「已收到分享的图片 ✓」. Go back to Chatbox and say 「用刚上传的图」; the model calls
-   `ark_recent_uploads()` and picks `files[0].path` itself — nothing to copy or paste.
+   `ark_recent_uploads()` and picks `files[0].ref` itself — nothing to copy or paste.
 
    The PWA routes are `/manifest.webmanifest`, `/icon-192.png`, `/icon-512.png`, `/sw.js`
    and `/share` (multipart). They all accept `ARK_UPLOAD_TOKEN`, never the MCP endpoint.
@@ -330,9 +341,10 @@ is just several tool calls, and verification is one `inspect_image` call.
    **Ark 上传**. It has no dependency on Chatbox or MCP: configure the server URL and
    `ARK_UPLOAD_TOKEN` (the upload page on Android shows a link that pre-fills both via the
    `arkupload://setup` deep link), then either pick images in the app or share them from the
-   gallery through the Android share sheet. It uploads with `POST /upload` and shows the
-   result. Build it with `gradle -p android :app:assembleDebug`; the **Android APK** workflow
-   also builds it on demand and uploads the debug APK as an artifact.
+   gallery through the Android share sheet. It uploads with `POST /upload`, retries transient
+   failures and shows the result. Build it with `gradle -p android :app:assembleRelease`; the
+   **Android APK** workflow builds a release-signed APK (stable signing key from repository
+   secrets) and uploads it as an artifact, so later builds install over the old app.
 1. **A public http(s) URL** — pass it straight in `images`.
 2. **`ark_upload_image(data=<base64>)`** — carries bytes over the MCP connection; use
    `upload_id`/`index`/`total` chunks when one call cannot hold the payload. Slices may arrive
@@ -343,8 +355,11 @@ is just several tool calls, and verification is one `inspect_image` call.
    curl -sS -X POST 'https://your-host/upload' \
         -H 'Authorization: Bearer <ARK_UPLOAD_TOKEN>' \
         --data-binary @photo.jpg
-   # -> {"ok":true,"path":"C:\\...\\input_ab12.jpg","bytes":363258}
+   # -> {"ok":true,"ref":"upload:input_ab12.jpg","bytes":363258,"filename":"input_ab12.jpg",...}
    ```
+
+   The response returns an opaque `ref` (no server path). Use the ref in `images` of
+   `generate_image`/`inspect_image`, or list recent refs with `ark_recent_uploads`.
 
    The body must decode as JPEG/PNG/WebP/GIF/BMP; the extension comes from the detected
    format. `ARK_UPLOAD_TOKEN` authorizes only the upload surface (`/upload`,
@@ -358,9 +373,11 @@ Relative paths are rejected with a message listing these options.
 Many clients (Chatbox included) do not render native `image` content blocks. Use the hosting
 path: when `ARK_UPLOAD_PROVIDER` is configured, every generation result carries `markdown`
 lines such as `![image](https://...)`; repeat them in your reply and any Markdown UI renders
-the picture. `ark_show_image` still works for local files that were not generated here (it
-re-encodes to 1024 px and uploads a copy). `mode="block"` is only for clients that render MCP
-images — do not use it with Chatbox.
+the picture. `ark_show_image` still works for upload refs, local files that were not generated
+here, or http(s) URLs (it re-encodes to 1024 px and uploads a copy). The returned URL is for
+Markdown display only — it is not a workspace file and should not be fetched/copied by
+workspace tools. There is no base64 block mode anymore; Chatbox truncated it, and native-image
+hosts already get generated images inline.
 
 ### Cloudflare Tunnel (worked example)
 

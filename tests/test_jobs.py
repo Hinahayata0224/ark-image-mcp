@@ -66,7 +66,8 @@ def test_unknown_job_is_reported():
 
 def test_poll_caps(monkeypatch):
     monkeypatch.setattr(config, "ARK_TRANSPORT", "http")
-    assert jobs.poll_cap() <= 10
+    assert jobs.poll_cap() == config.ARK_JOB_POLL_MAX_HTTP
+    assert jobs.poll_cap() >= 20
     monkeypatch.setattr(config, "ARK_TRANSPORT", "stdio")
     assert jobs.poll_cap() == config.ARK_JOB_POLL_MAX_STDIO
 

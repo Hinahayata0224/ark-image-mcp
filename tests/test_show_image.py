@@ -41,16 +41,26 @@ def test_show_image_without_hosting_is_config_error(monkeypatch, tmp_path):
     assert res.structured_content["error_type"] == "config"
 
 
-def test_show_image_block_mode(tmp_path):
+def test_show_image_accepts_upload_ref(tmp_path, monkeypatch):
     p = _jpeg(tmp_path)
-    res = server.ark_show_image(str(p), mode="block")
-    assert [c.type for c in res.content] == ["text", "image"]
-    assert res.structured_content["ok"] is True
-
-
-def test_show_image_invalid_mode(tmp_path):
-    res = server.ark_show_image(str(_jpeg(tmp_path)), mode="nope")
+    monkeypatch.setattr(server.hosting, "describe_config",
+                        lambda: {"enabled": True, "provider": "aliyun", "ok": True})
+    monkeypatch.setattr(server.hosting, "upload_paths",
+                        lambda paths, notes: (["https://share/ref.jpg"], notes))
+    monkeypatch.setattr(server.uploads, "input_dir", lambda: str(tmp_path))
+    # Refs are validated server-side and are not treated as filesystem paths.
+    res = server.ark_show_image("upload:missing.jpg")
     assert res.structured_content["error_type"] == "invalid_argument"
+    res = server.ark_show_image("upload:x.jpg")
+    assert res.structured_content["ok"] is True
+    assert res.structured_content["markdown"] == "![image](https://share/ref.jpg)"
+
+
+def test_show_image_mode_argument_is_ignored_for_compatibility():
+    res = server.ark_show_image("https://example.com/a.jpg", mode="block")
+    assert res.structured_content["ok"] is True
+    assert res.structured_content["markdown"] == "![image](https://example.com/a.jpg)"
+    assert all(c.type == "text" for c in res.content)
 
 
 def test_show_image_missing_file():

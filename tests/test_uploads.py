@@ -145,10 +145,12 @@ def test_upload_tools_through_mcp(tmp_path, monkeypatch):
     up, rec = asyncio.run(run())
     assert up.is_error is False
     assert up.structured_content["ok"] is True
-    assert up.structured_content["path"].startswith(str(tmp_path))
+    ref = up.structured_content["ref"]
+    assert ref.startswith("upload:")
+    assert "path" not in up.structured_content
     assert rec.structured_content["ok"] is True
-    assert rec.structured_content["files"][0]["filename"] == os.path.basename(
-        up.structured_content["path"])
+    assert rec.structured_content["files"][0]["ref"] == ref
+    assert "path" not in rec.structured_content["files"][0]
 
 
 # ---------- HTTP upload page / recent ----------
@@ -181,7 +183,8 @@ def test_upload_post_and_recent_endpoints(tmp_path, monkeypatch):
     resp = asyncio.run(upload_web.handle_upload(_Req(_jpeg_bytes())))
     payload = json.loads(resp.body)
     assert resp.status_code == 200 and payload["ok"] is True
-    assert payload["path"].startswith(str(tmp_path))
+    assert payload["ref"].startswith("upload:")
+    assert "path" not in payload
     assert "`images` list" in payload["hint"]
 
     resp = asyncio.run(upload_web.handle_upload(_Req(b"not an image")))
@@ -192,6 +195,8 @@ def test_upload_post_and_recent_endpoints(tmp_path, monkeypatch):
     resp = asyncio.run(upload_web.handle_recent(_Req()))
     recent = json.loads(resp.body)
     assert recent["ok"] is True and recent["files"][0]["filename"] == payload["filename"]
+    assert recent["files"][0]["ref"] == payload["ref"]
+    assert "path" not in recent["files"][0]
 
 
 def test_upload_size_cap(tmp_path, monkeypatch):

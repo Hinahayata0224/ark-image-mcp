@@ -78,7 +78,7 @@ ARK_INLINE_IMAGES = os.environ.get("ARK_INLINE_IMAGES", "1").strip().lower() not
 )
 # How long one poll of a background job may block. Mobile Chatbox clients were
 # measured cutting a silent HTTP request near 40 s, so HTTP polls stay short.
-ARK_JOB_POLL_MAX_HTTP = int(os.environ.get("ARK_JOB_POLL_MAX", "8"))
+ARK_JOB_POLL_MAX_HTTP = int(os.environ.get("ARK_JOB_POLL_MAX", "25"))
 ARK_JOB_POLL_MAX_STDIO = 60
 JOB_TTL = 3600
 JOB_MAX = 32

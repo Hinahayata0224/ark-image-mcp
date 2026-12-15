@@ -6,7 +6,6 @@ transport keeps the phone/Chatbox flow: browser upload page, bearer token via
 header or query, auto-deferred jobs and Markdown-ready hosted image links.
 """
 
-import base64
 import json
 import os
 import tempfile
@@ -14,7 +13,7 @@ from typing import Optional
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
-from mcp.types import ImageContent, TextContent, ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from . import __version__, ark_api, config, hosting, jobs, media, upload_web, uploads
 from .config import logger
@@ -88,8 +87,6 @@ SHOW_OUTPUT_SCHEMA = {
         "source": {"type": "string"},
         "bytes": {"type": "integer"},
         "note": {"type": "string"},
-        "mime": {"type": "string"},
-        "inline": {"type": "boolean"},
         "error_type": {"type": "string"},
         "error": {"type": "string"},
     },
@@ -100,7 +97,7 @@ UPLOAD_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "ok": {"type": "boolean"},
-        "path": {"type": "string"},
+        "ref": {"type": "string"},
         "bytes": {"type": "integer"},
         "filename": {"type": "string"},
         "pending": {"type": "boolean"},
@@ -124,7 +121,7 @@ RECENT_OUTPUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
+                    "ref": {"type": "string"},
                     "filename": {"type": "string"},
                     "bytes": {"type": "integer"},
                     "uploaded_at": {"type": "integer"},
@@ -149,32 +146,39 @@ def _build_instructions() -> str:
         "TOOLS\n"
         "- generate_image(prompt, images?, size, model?, region?, watermark?, output_dir?): "
         "text-to-image, instruction-based edit, multi-image fusion, revision and portrait generation. "
-        "`images` is an ordered list of local paths, public http(s) URLs or data URIs (up to "
-        "ARK_MAX_REF_IMAGES). Refer to them as 图1, 图2... in the prompt. For an edit, put the image to edit "
+        "`images` entries can be server upload refs (`upload:...` from ark_recent_uploads/"
+        "ark_upload_image), local paths, public http(s) URLs or data URIs (up to ARK_MAX_REF_IMAGES). "
+        "Pass refs exactly as returned; they are NOT filesystem paths and work only in ark_* image "
+        "inputs. Refer to images as 图1, 图2... in the prompt. For an edit, put the image to edit "
         "first and be explicit about what changes and what must stay. For a revision, pass the previous "
         "result as image 1 and the original as image 2, and give only the issues to fix. For a portrait, "
         "pass the identity template as image 1 and the style reference as image 2, and state which parts "
         "come from each. region='[x1,y1,x2,y2]' (0-1000) restricts an edit to that box via Seedream's "
         "<bbox> prompt tag.\n"
         "- inspect_image(images, question, max_tokens?): ask a vision model about 1-5 images "
-        "(describe, locate, compare/verify, scene or identity profile).\n"
+        "(describe, locate, compare/verify, scene or identity profile). Put ALL sub-questions in ONE "
+        "call; each call takes 30-70 s, so a second call is expensive.\n"
         "SLOW CALLS OVER HTTP: generate_image and inspect_image return {ok:true, job_id, status:'running'} "
-        "immediately; poll ark_job_status(job_id, wait_seconds=8) until status is 'ok' or 'error', then "
-        "read `result`. This is normal, not a failure. Over stdio they return the real result directly.\n"
+        "immediately; poll ark_job_status(job_id, wait_seconds=25) until status is 'ok' or 'error', then "
+        "read `result`. Use one long poll (25 s), not many short ones. This is normal, not a failure. "
+        "Over stdio they return the real result directly.\n"
         "FILES THAT ONLY EXIST ON THE CLIENT (phone/Chatbox): open <UPLOAD_PAGE> in a browser, pick the "
-        "photo, then call ark_recent_uploads() and pass files[0].path inside the images list. If the user "
+        "photo, then call ark_recent_uploads() and pass files[0].ref inside the images list. If the user "
         "says they just uploaded or just shared a photo (e.g. '用刚上传的图'), call ark_recent_uploads() "
-        "immediately and use the newest entry without asking for a path. Alternatives: a public http(s) "
-        "URL, or ark_upload_image(data=<base64>) (use upload_id/index/total chunks when large). Never "
-        "guess a server path.\n"
+        "immediately and use the newest ref without asking for a path. Alternatives: a public http(s) "
+        "URL, or ark_upload_image(data=<base64>) (use upload_id/index/total chunks when large). Refs and "
+        "server paths cannot be opened by workspace/file tools; do not try to copy or download them into "
+        "a workspace. If you need to show an uploaded image in chat, call ark_show_image(image=<ref>).\n"
         "RESULTS: {ok:true, files, prompt, ...} or {ok:false, error_type, error}. When image hosting is "
-        "configured, results also include share_urls and markdown lines.\n"
+        "configured, results include share_urls and markdown lines. On phone/remote hosts use those "
+        "Markdown lines for display instead of trying to move local files into a workspace. `files` are "
+        "server-side paths and only work with ark_* tools on this server.\n"
         "SHOWING IMAGES: if a result contains markdown, repeat those lines verbatim. Desktop/stdio hosts "
         "that render MCP images already get the image inline. For Markdown-only clients call "
-        "ark_show_image(image=<path>, mode='markdown') and repeat its markdown. NEVER use mode='block' with "
-        "Chatbox: it prints raw base64. Use output_dir when the server shares your filesystem and you want "
-        "files in a specific directory. Keep prompts concise (roughly <=300 Chinese characters / 600 English "
-        "words)."
+        "ark_show_image(image=<path or upload ref>) and repeat its markdown. The returned URL is for "
+        "Markdown display only; do not try to fetch or copy it with workspace tools. Use output_dir when "
+        "the server shares your filesystem. Keep prompts concise (roughly <=300 Chinese characters / 600 "
+        "English words)."
     ).replace("<UPLOAD_PAGE>", config.upload_page_url())
 
 
@@ -253,6 +257,18 @@ def _normalize_images(value) -> list:
     return [str(v).strip() for v in value if v is not None and str(v).strip()]
 
 
+def _resolve_image_refs(value) -> list:
+    """Normalize image sources and resolve `upload:<filename>` refs to server files."""
+    sources = _normalize_images(value)
+    resolved = []
+    for source in sources:
+        if source.startswith(uploads.REF_PREFIX):
+            resolved.append(uploads.resolve_ref(source))
+        else:
+            resolved.append(source)
+    return resolved
+
+
 def _pick_model(model: Optional[str], coordinate: bool = False) -> str:
     if model and model.strip():
         return model.strip()
@@ -281,7 +297,10 @@ def generate_image_core(prompt: str, images=None, size: str = "2K",
             f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
             f"or WIDTHxHEIGHT with each side 512-4096.")
 
-    image_list = _normalize_images(images)
+    try:
+        image_list = _resolve_image_refs(images)
+    except ValueError as e:
+        return _error_payload("invalid_argument", str(e))
     try:
         output_path = _resolve_output_dir(output_dir)
     except OSError as e:
@@ -341,6 +360,10 @@ def inspect_image_core(images=None, question: str = "", max_tokens: int = 1600) 
             "invalid_argument",
             f"at most {config.ARK_MAX_VISION_IMAGES} images can be inspected in one call "
             f"(got {len(sources)}); split the question or use fewer images.")
+    try:
+        sources = _resolve_image_refs(sources)
+    except ValueError as e:
+        return _error_payload("invalid_argument", str(e))
     if not question or not question.strip():
         return _error_payload("invalid_argument", "question must not be empty.")
     try:
@@ -384,17 +407,25 @@ def generate_image(
 
     This sends your instruction and all reference images straight to Seedream;
     no intermediate vision-model prompt rewrite happens. Over HTTP the call
-    returns a job handle immediately — poll ark_job_status(job_id) until done;
-    over stdio it returns the result (and the image content) directly.
+    returns a job handle immediately — poll ark_job_status(job_id,
+    wait_seconds=25) until done; over stdio it returns the result (and the
+    image content) directly.
+
+    In phone/Chatbox sandboxes, server `files` paths and returned URLs cannot
+    be opened by workspace tools. Use `markdown`/`share_urls` from the result
+    for display, and pass upload refs (`upload:...`) in `images`; do not try to
+    copy server files into a workspace.
 
     Args:
         prompt: Natural-language description of the image or the change. Be
             explicit about what to change and what to keep. Refer to reference
             images as 图1, 图2... For a revision, pass the previous result and
             the original as images, and list only the issues to fix.
-        images: Ordered reference images: local paths, public http(s) URLs or
-            data URIs. The first image is the main image to edit. Up to
-            ARK_MAX_REF_IMAGES (10 by default for Seedream 5.5 / 5.0).
+        images: Ordered reference images: upload refs (`upload:...` from
+            ark_recent_uploads/ark_upload_image), local paths, public http(s)
+            URLs or data URIs. The first image is the main image to edit. Up to
+            ARK_MAX_REF_IMAGES (10 by default for Seedream 5.5 / 5.0). Refs are
+            server-side handles, not filesystem paths.
         size: Square presets "1K"/"1.5K"/"2K"/"4K" or explicit "WIDTHxHEIGHT"
             (each side 512-4096; area >= 921600 px).
         model: Optional Seedream model override (default ARK_MODEL: Seedream
@@ -435,8 +466,13 @@ def inspect_image(
     and the intent, or build a scene/identity profile. Over HTTP the call
     returns a job handle immediately — poll ark_job_status until done.
 
+    Put ALL the details you need into ONE question (e.g. "return JSON with
+    bbox, aspect ratio and outfit details"): each vision call takes ~30-70 s,
+    so a follow-up question is expensive.
+
     Args:
-        images: 1-5 images (local paths, URLs or data URIs).
+        images: 1-5 images as upload refs (`upload:...`), local paths, URLs or
+            data URIs.
         question: The question or instruction for the vision model. For strict
             JSON output, say so explicitly in the question.
         max_tokens: Maximum answer length (default 1600, clamped 200-4096).
@@ -456,13 +492,14 @@ def inspect_image(
     ),
     output_schema=JOB_OUTPUT_SCHEMA,
 )
-def ark_job_status(job_id: str, wait_seconds: int = 0) -> ToolResult:
+def ark_job_status(job_id: str, wait_seconds: int = 25) -> ToolResult:
     """Check a background job started by an HTTP tool call.
 
     Over HTTP, slow calls return {"ok": true, "job_id": ..., "status":
-    "running"} in milliseconds. Call this with wait_seconds=8, repeatedly while
-    status is "running". When status is "ok" the `result` field is the tool's
-    normal output; when "error", read `error`/`result`.
+    "running"} in milliseconds. Call this with wait_seconds=25 (the default and
+    the cap over HTTP); one long poll is far cheaper than several short ones.
+    When status is "ok" the `result` field is the tool's normal output; when
+    "error", read `error`/`result`.
     """
     data = _project(jobs.job_status(job_id, wait_seconds), JOB_OUTPUT_SCHEMA)
     return _simple_result(data)
@@ -477,104 +514,90 @@ def ark_job_status(job_id: str, wait_seconds: int = 0) -> ToolResult:
     output_schema=SHOW_OUTPUT_SCHEMA,
 )
 def ark_show_image(image: str, max_dim: int = 1024, mode: str = "markdown") -> ToolResult:
-    """Make an image visible in the chat.
+    """Get a Markdown line that makes an image visible in a Markdown chat UI.
 
-    `mode="markdown"` (default) uploads a chat-sized copy through the configured
-    image host and returns a Markdown line plus the public URL. Repeat that line
-    verbatim in your reply; this is the Chatbox/phone path. `mode="block"`
-    returns a native MCP image block — only for clients known to render MCP
-    images (never Chatbox).
+    Uploads a chat-sized copy through the configured image host and returns
+    `markdown` plus a public `url`. Repeat the Markdown line verbatim in your
+    reply (this is the Chatbox/phone path). The returned URL is for Markdown
+    display only — do not try to fetch or copy it with workspace/file tools.
+    Desktop hosts that render images already receive generated images inline.
+    The old base64 image-block mode was removed (Chatbox truncated it); the
+    `mode` argument is accepted only for backward compatibility and ignored.
 
     Args:
-        image: Local path on the server, or an http(s) URL.
+        image: Upload ref (`upload:...` from ark_recent_uploads), a local path
+            on the server, or an http(s) URL.
         max_dim: Longest side in pixels for the uploaded copy.
-        mode: "markdown" (default) or "block".
+        mode: Ignored legacy argument; the tool always returns Markdown.
     """
     try:
         max_dim = max(256, min(int(max_dim or 1024), 2048))
     except (TypeError, ValueError):
         max_dim = 1024
-    mode = (mode or "markdown").strip().lower()
-    if mode not in ("markdown", "block"):
-        return _simple_result(_error_payload("invalid_argument",
-                                             "mode must be 'markdown' or 'block'"))
 
-    if mode == "markdown":
-        if image.startswith(("http://", "https://")):
-            data = {
-                "ok": True,
-                "markdown": f"![image]({image})",
-                "url": image,
-                "source": image[:200],
-                "note": "Repeat the markdown field verbatim in your reply.",
-            }
-            return _simple_result(data)
-        try:
-            data_bytes, label = media.load_input_image(image)
-        except Exception as e:  # noqa: BLE001
-            return _simple_result(_error_payload("load", f"failed to load image: {e}"))
-
-        host = hosting.describe_config()
-        if not host["enabled"]:
-            return _simple_result(_error_payload(
-                "config",
-                "no image host configured, so no public URL is available to embed. "
-                "Set ARK_UPLOAD_PROVIDER (e.g. aliyun) or pass an http(s) URL. "
-                f"The local file is still at: {label[:200]}"))
-
-        try:
-            payload = media.to_display_jpeg(data_bytes, max_dim=max_dim)
-        except Exception as e:  # noqa: BLE001
-            return _simple_result(_error_payload("load", f"failed to re-encode image: {e}"))
-
-        tmpdir = tempfile.mkdtemp(prefix="ark_show_")
-        tmp_path = os.path.join(tmpdir, "show.jpg")
-        try:
-            with open(tmp_path, "wb") as fh:
-                fh.write(payload)
-            notes = []
-            urls, notes = hosting.upload_paths([tmp_path], notes)
-        finally:
-            try:
-                os.remove(tmp_path)
-                os.rmdir(tmpdir)
-            except OSError:
-                pass
-
-        if not urls:
-            return _simple_result(_error_payload(
-                "api", "upload failed: " + ("; ".join(notes) if notes else "no URL returned")))
+    source_text = (image or "").strip()
+    if source_text.startswith(("http://", "https://")):
         data = {
             "ok": True,
-            "markdown": f"![image]({urls[0]})",
-            "url": urls[0],
-            "source": label[:200],
-            "bytes": len(payload),
-            "note": "Repeat the markdown field verbatim in your reply so the client renders the picture.",
+            "markdown": f"![image]({source_text})",
+            "url": source_text,
+            "source": source_text[:200],
+            "note": "Repeat the markdown field verbatim in your reply. The URL is for "
+                    "Markdown display only; do not try to download it with workspace tools.",
         }
         return _simple_result(data)
 
-    # mode == "block"
+    if source_text.startswith(uploads.REF_PREFIX):
+        try:
+            source_text = uploads.resolve_ref(source_text)
+        except ValueError as e:
+            return _simple_result(_error_payload("invalid_argument", str(e)))
+
     try:
-        data_bytes, label = media.load_input_image(image)
+        data_bytes, label = media.load_input_image(source_text)
+    except Exception as e:  # noqa: BLE001
+        return _simple_result(_error_payload("load", f"failed to load image: {e}"))
+
+    host = hosting.describe_config()
+    if not host["enabled"]:
+        return _simple_result(_error_payload(
+            "config",
+            "no image host configured, so no public URL is available to embed. "
+            "Set ARK_UPLOAD_PROVIDER (e.g. aliyun) or pass an http(s) URL."))
+
+    try:
         payload = media.to_display_jpeg(data_bytes, max_dim=max_dim)
     except Exception as e:  # noqa: BLE001
-        return _simple_result(_error_payload("load", f"failed to prepare image: {e}"))
-    summary = {
+        return _simple_result(_error_payload("load", f"failed to re-encode image: {e}"))
+
+    tmpdir = tempfile.mkdtemp(prefix="ark_show_")
+    tmp_path = os.path.join(tmpdir, "show.jpg")
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(payload)
+        notes = []
+        urls, notes = hosting.upload_paths([tmp_path], notes)
+    finally:
+        try:
+            os.remove(tmp_path)
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+    if not urls:
+        return _simple_result(_error_payload(
+            "api", "upload failed: " + ("; ".join(notes) if notes else "no URL returned")))
+    data = {
         "ok": True,
-        "source": label[:200],
-        "mime": "image/jpeg",
+        "markdown": f"![image]({urls[0]})",
+        "url": urls[0],
+        "source": image[:200] if image else label[:200],
         "bytes": len(payload),
-        "inline": True,
-        "note": "Image returned as an inline image block; clients without image rendering "
-                "will only show this summary.",
+        "note": "Repeat the markdown field verbatim in your reply so the client renders "
+                "the picture. The URL is for Markdown display only; do not try to fetch or "
+                "copy it with workspace tools.",
     }
-    return ToolResult(
-        content=[_json_text(summary),
-                 ImageContent(type="image", data=base64.b64encode(payload).decode(),
-                              mime_type="image/jpeg")],
-        structured_content=summary,
-    )
+    return _simple_result(data)
 
 
 @mcp.tool(
@@ -594,11 +617,17 @@ def ark_upload_image(data: str, filename: str = "", upload_id: str = "",
     For large images, send the same base64 string in slices with the same
     upload_id, increasing index and total=N; split at a multiple of 4 characters.
     Each intermediate reply returns {"ok": true, "pending": true, "received": n};
-    the final reply returns {"ok": true, "path": ...}. Pass that path inside the
-    `images` list of generate_image. A pre-uploaded file is also available via
-    ark_recent_uploads after using the browser page.
+    the final reply returns {"ok": true, "ref": "upload:..."}. Pass that `ref`
+    inside the `images` list of generate_image or inspect_image. A ref is a
+    server-side handle, not a filesystem path; do not use it with workspace/file
+    tools. A pre-uploaded file is also available via ark_recent_uploads after
+    using the browser page.
     """
-    return uploads.handle_mcp_upload(data, filename, upload_id, index, total)
+    result = uploads.handle_mcp_upload(data, filename, upload_id, index, total)
+    if isinstance(result, dict) and "path" in result:
+        result = dict(result)
+        result.pop("path", None)
+    return result
 
 
 @mcp.tool(
@@ -612,12 +641,15 @@ def ark_upload_image(data: str, filename: str = "", upload_id: str = "",
 def ark_recent_uploads(limit: int = 5) -> dict:
     """List recent images uploaded to this server, newest first.
 
-    Use after the user uploads a photo through the browser page. Take
-    files[0].path and pass it inside the `images` list of generate_image.
+    Use after the user uploads a photo through the browser page. Each entry has
+    an opaque server ref such as "upload:input_ab12.jpg"; pass files[0].ref in
+    the `images` list of generate_image or inspect_image. These refs are NOT
+    filesystem paths and cannot be opened with workspace/file tools; do not try
+    to copy them into a workspace.
     """
-    files = uploads.recent_uploads(limit)
+    files = uploads.recent_uploads_public(limit)
     return {"ok": True, "files": files, "count": len(files),
-            "hint": "Use files[0].path inside the images list." if files
+            "hint": "Pass files[0].ref inside the images list (not a workspace path)." if files
             else "No uploads yet. Open the /upload page in a browser to add one."}
 
 

@@ -21,10 +21,33 @@ def _ok(**fields) -> dict:
     return {"ok": True, **fields}
 
 
+REF_PREFIX = "upload:"
+
+
 def input_dir() -> str:
     d = config.ARK_INPUT_DIR or os.path.join(tempfile.gettempdir(), "ark-image-inputs")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def make_ref(filename: str) -> str:
+    """Opaque server-side reference returned instead of a machine-specific path."""
+    return REF_PREFIX + os.path.basename(filename)
+
+
+def resolve_ref(ref: str) -> str:
+    """Resolve an ``upload:<filename>`` reference to the local input file path."""
+    if not isinstance(ref, str) or not ref.startswith(REF_PREFIX):
+        raise ValueError(f"not an upload reference: {ref!r}")
+    name = ref[len(REF_PREFIX):].strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError(f"invalid upload reference: {ref!r}")
+    path = os.path.join(input_dir(), name)
+    if not os.path.isfile(path):
+        raise ValueError(
+            f"upload reference {ref!r} was not found; call ark_recent_uploads to get a "
+            "current reference, or upload the image again")
+    return path
 
 
 def decode_image_payload(raw: str) -> bytes:
@@ -79,7 +102,8 @@ def save_upload_bytes(body: bytes, prefix: str = "input") -> dict:
         return {"ok": False, "error": f"could not write upload: {e}", "_status": 500}
 
     logger.info("Received upload: %s (%d bytes)", name, len(body))
-    return {"ok": True, "path": path, "bytes": len(body), "filename": name}
+    return {"ok": True, "path": path, "ref": make_ref(name),
+            "bytes": len(body), "filename": name}
 
 
 def recent_uploads(limit: int = 5) -> list:
@@ -97,10 +121,19 @@ def recent_uploads(limit: int = 5) -> list:
             continue
         if not os.path.isfile(full):
             continue
-        entries.append({"path": full, "filename": name, "bytes": st.st_size,
-                        "uploaded_at": int(st.st_mtime)})
+        entries.append({"path": full, "ref": make_ref(name), "filename": name,
+                        "bytes": st.st_size, "uploaded_at": int(st.st_mtime)})
     entries.sort(key=lambda e: e["uploaded_at"], reverse=True)
     return entries[:max(1, min(int(limit or 5), 20))]
+
+
+def recent_uploads_public(limit: int = 5) -> list:
+    """Recent uploads with opaque refs only (no server filesystem paths)."""
+    out = []
+    for entry in recent_uploads(limit):
+        out.append({"ref": entry["ref"], "filename": entry["filename"],
+                    "bytes": entry["bytes"], "uploaded_at": entry["uploaded_at"]})
+    return out
 
 
 def store_image_bytes(img_data: bytes, filename: str) -> dict:
@@ -128,7 +161,7 @@ def store_image_bytes(img_data: bytes, filename: str) -> dict:
         return _err("load", f"could not write upload: {e}")
 
     logger.info("Received MCP upload: %s (%d bytes)", name, len(img_data))
-    return _ok(path=path, bytes=len(img_data), filename=name)
+    return _ok(path=path, ref=make_ref(name), bytes=len(img_data), filename=name)
 
 
 # In-flight chunked uploads: upload_id -> {"chunks": {index: str}, "total": n,

@@ -146,6 +146,24 @@ def test_output_dir_defaults_to_env(monkeypatch, tmp_path):
     assert captured["output_dir"] == str(tmp_path)
 
 
+def test_upload_refs_work_in_generate_and_inspect(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "ARK_INPUT_DIR", str(tmp_path))
+    (tmp_path / "pic.jpg").write_bytes(_jpeg_bytes())
+    _no_vision(monkeypatch)
+    captured = _capture(monkeypatch)
+
+    out = server.generate_image_core("edit it", images=["upload:pic.jpg"])
+    assert out["ok"] is True
+    assert captured["payload"]["image"].startswith("data:image/jpeg;base64,")
+
+    monkeypatch.setattr(ark_api, "chat_with_images", lambda *a, **k: "seen")
+    out = server.inspect_image_core(images="upload:pic.jpg", question="what?")
+    assert out["ok"] is True and out["answer"] == "seen"
+
+    out = server.generate_image_core("edit it", images=["upload:missing.jpg"])
+    assert out["ok"] is False and out["error_type"] == "invalid_argument"
+
+
 def test_prompt_is_kept_concise_and_not_rewritten(monkeypatch):
     _no_vision(monkeypatch)
     captured = _capture(monkeypatch)

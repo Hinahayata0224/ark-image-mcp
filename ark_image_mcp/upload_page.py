@@ -161,7 +161,7 @@ async function copyFrom(el) {
       pathEl.hidden = false;
       selectForManualCopy(pathEl);
     }
-    el.textContent = '长按路径复制';
+    el.textContent = '长按复制';
   }
   setTimeout(() => { el.textContent = label; }, 3000);
 }
@@ -179,13 +179,13 @@ document.addEventListener('click', (ev) => {
   copyFrom(el);
 });
 
-function successHtml(path) {
+function successHtml(ref) {
   return '<b>上传成功 ✓</b>' +
     '<div class="hint" style="margin-top:8px;font-size:14px;color:#cfe8d8">' +
     '回到 Chatbox，直接说：<b>用刚上传的图，把它……</b></div>' +
-    '<div class="path" data-path="' + esc(path) + '">' + esc(path) + '</div>' +
-    '<button class="copy" data-path="' + esc(path) + '">复制路径</button>' +
-    '<div class="hint">按钮没反应就长按路径手动复制。助手会自动取最新上传的那张。</div>';
+    '<div class="path" data-path="' + esc(ref || '') + '">' + esc(ref || '') + '</div>' +
+    '<button class="copy" data-path="' + esc(ref || '') + '">复制引用</button>' +
+    '<div class="hint">这是给 ark_* 工具用的服务器引用，不是文件路径；助手会自动取最新上传的那张。</div>';
 }
 
 async function uploadFile(f) {
@@ -201,7 +201,7 @@ async function uploadFile(f) {
     });
     const j = await r.json();
     if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
-    show(successHtml(j.path), 'ok');
+    show(successHtml(j.ref), 'ok');
     loadRecent();
   } catch (e) {
     show('上传失败：' + e.message, 'err');
@@ -225,9 +225,9 @@ async function loadRecent() {
     ul.innerHTML = j.files.map(f =>
       '<li><div class="name"><b>' + esc(f.filename) + '</b><span>' +
       fmtSize(f.bytes) + '</span></div>' +
-      '<button data-path="' + esc(f.path) + '">复制</button>' +
-      '<div class="path" hidden data-path="' + esc(f.path) + '">' +
-      esc(f.path) + '</div></li>'
+      '<button data-path="' + esc(f.ref || '') + '">复制</button>' +
+      '<div class="path" hidden data-path="' + esc(f.ref || '') + '">' +
+      esc(f.ref || '') + '</div></li>'
     ).join('');
   } catch (e) {}
 }

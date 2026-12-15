@@ -64,14 +64,16 @@ async def handle_upload(request):
 
     report = uploads.save_upload_bytes(body)
     status = report.pop("_status", 200)
+    report.pop("path", None)
     if report.get("ok"):
-        report["hint"] = "Pass this absolute path inside the `images` list of generate_image."
+        report["hint"] = ("Pass this ref inside the `images` list of generate_image or "
+                          "inspect_image; it is a server handle, not a file path.")
     return JSONResponse(report, status_code=status)
 
 
 async def handle_recent(request):
     """GET /recent — recent uploads as JSON, used by the page and by clients."""
-    return JSONResponse({"ok": True, "files": uploads.recent_uploads(5)})
+    return JSONResponse({"ok": True, "files": uploads.recent_uploads_public(5)})
 
 
 async def handle_health(request):
