@@ -49,9 +49,26 @@ def test_template_presets_waist_and_arms():
 
 
 def test_portrait_roles_are_explicit():
-    # ark_portrait_from_ref 的指令必须明确：第一张=身份、第二张=风格
-    import inspect
-    src = inspect.getsource(server.refine_portrait_prompt)
-    assert "IDENTITY" in src and "identity to preserve" in src
-    assert "STYLE REFERENCE" in src
-    assert "Never use the face or identity of the SECOND" in src
+    # The prompt must assign image roles: image1 = identity template, image2 = style reference.
+    prompt = server._portrait_prompt("身份画像：鹅蛋脸", "微笑")
+    assert "图1（身份模板）" in prompt
+    assert "图2（风格参考图）" in prompt
+    assert "绝不要变成其他任何人的脸" in prompt
+    assert "身份画像：鹅蛋脸" in prompt
+    assert "额外要求：微笑" in prompt
+
+
+def test_edit_prompt_passes_intent_and_profile_verbatim():
+    prompt = server._edit_prompt("把背景换成海边", num_refs=3, scene_profile="白裙女孩")
+    assert "图1 是要编辑的参考图" in prompt
+    assert "图2 起" in prompt
+    assert "把背景换成海边" in prompt
+    assert "白裙女孩" in prompt
+
+
+def test_revise_prompt_roles():
+    prompt = server._revise_prompt("把手指修好", has_reference=True, scene_profile="白裙女孩")
+    assert "图1 是上一轮生成的结果" in prompt
+    assert "图2 是原始参考照片" in prompt
+    assert "把手指修好" in prompt
+    assert "白裙女孩" in prompt

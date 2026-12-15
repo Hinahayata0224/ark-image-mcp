@@ -14,7 +14,8 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 import requests
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from uploader import describe_config, upload_paths
 
@@ -118,23 +119,31 @@ mcp = FastMCP(
         "Only trivially fast tools (ark_recent_uploads, ark_upload_image) return their result inline.\n"
         "If a poll dies with a connection error, just call ark_job_status again with the same "
         "job_id — the job keeps running on the server.\n\n"
-        "Two models power this server (handled internally):\n"
-        "- Seedream 5.0 pro: generates/edits images (image-to-image).\n"
-        "- Doubao Seed 2.1 pro (vision): reads reference images and rewrites edit intent into detailed "
-        "faithful English prompts; also builds scene profiles and revision prompts.\n\n"
+        "Two model roles (handled internally):\n"
+        "- Seedream (default Seedream 5.5; override with ARK_MODEL): generates/edits images. It natively "
+        "reads up to 10 reference images and instruction-based edits, so edits/revises/portraits send "
+        "every reference image straight to Seedream — there is NO intermediate prompt rewrite.\n"
+        "- Doubao Seed 2.1 pro (vision): used ONLY by the explicit perception/QA tools "
+        "(ark_analyze_image, ark_locate_object, ark_verify_edit, ark_scene_profile, and the identity "
+        "profile step of ark_generate_identity_templates).\n\n"
         "TOOLS and recommended workflow:\n"
         "1. ark_scene_profile(images, focus): analyze MULTIPLE photos of the same scene/person into one "
         "structured scene profile (character, outfit, per-photo framing/crop range, background, lighting, "
         "cross-photo details). Build it once per scene, then reuse the returned text across edits.\n"
-        "2. ark_edit_image(intent, image, size, watermark, scene_profile): edit a single reference image. "
-        "The vision model rewrites your intent (natural language, e.g. 'enlarge the girl's bust slightly; "
-        "keep clothing structure and colors unchanged') into a detailed prompt, then Seedream generates. "
-        "Pass scene_profile for scene consistency. For OUTPAINTING (extending the canvas), say explicitly "
-        "which edge to extend and how far (e.g. 'extend downward to reveal the waist to lower abdomen').\n"
+        "2. ark_edit_image(intent, image, size, watermark, scene_profile, context_images): edit a reference "
+        "image. Your intent (natural language, e.g. 'enlarge the girl's bust slightly; keep clothing "
+        "structure and colors unchanged') goes straight to Seedream together with the image and any "
+        "context_images (those are passed as extra reference images, not just text hints). Pass "
+        "scene_profile for scene consistency. For OUTPAINTING (extending the canvas), say explicitly "
+        "which edge to extend and how far (e.g. 'extend downward to reveal the waist to lower abdomen'). "
+        "Use region='[x1,y1,x2,y2]' (0-1000 normalized) for coordinate-scoped edits: it becomes Seedream's "
+        "<bbox>x1 y1 x2 y2</bbox> prompt tag and is routed to ARK_COORD_MODEL automatically. A mask image "
+        "is accepted but only its white area's bounding box can be sent (Ark has no pixel mask).\n"
         "3. ark_revise_image(revision, image, reference, size, watermark, scene_profile): iterate on a "
         "previous result from user feedback. Pass the PREVIOUS RESULT as image (it already contains the "
-        "correct content), the original photo as reference, and list EVERY issue in revision explicitly "
-        "(position/shape/texture); everything not mentioned stays identical to the current result.\n"
+        "correct content), the original photo as reference (it is now also passed to Seedream), and list "
+        "EVERY issue in revision explicitly (position/shape/texture); everything not mentioned stays "
+        "identical to the current result.\n"
         "4. ark_generate_image(prompt, image, size, watermark, response_format): direct generation with a "
         "given prompt; supports 'b64_json' response_format.\n\n"
         "KEY CONSTRAINTS:\n"
@@ -155,25 +164,30 @@ mcp = FastMCP(
         "Small images (a few hundred KB) can instead be inlined as a data: or b64: payload. Never "
         "guesstimate a server path from a client-side relative path.\n"
         "- Output images are saved to the caller's current working directory as ark_img_*.jpg; the report "
-        "includes files, usage, notes, and refined_prompt (the actual prompt the vision model wrote - "
-        "review it to verify intent fidelity).\n"
-        "- If image hosting is configured, the report also carries share_urls (public links) and a "
-        "hosting block. Surface share_urls verbatim when the user needs to view an image from another "
-        "device or chat app, since local file paths do not open on a phone.\n"
-        "- SHOWING AN IMAGE: always prefer MARKDOWN over MCP image blocks. Call "
+        "includes files, usage, notes, and prompt (the exact prompt sent to Seedream - review it to "
+        "verify intent fidelity).\n"
+        "- If image hosting is configured, the report also carries share_urls (public links), a hosting "
+        "block, and markdown lines. Surface share_urls verbatim when the user needs to view an image from "
+        "another device or chat app, since local file paths do not open on a phone.\n"
+        "- SHOWING AN IMAGE: modern hosts that render MCP image content already receive the generated "
+        "image inline from the generation tools; do not call ark_show_image again in that case. When the "
+        "result contains a `markdown` field (image hosting configured), repeat that line verbatim. For "
+        "clients that only render Markdown (Chatbox and the mobile app), call "
         "ark_show_image(image=<local path from a previous result>) with mode left at its default "
         "'markdown', then repeat the returned `markdown` field verbatim in your reply — that is what "
         "makes the picture render inside the chat. Do this by default whenever you generate or edit "
-        "an image, without waiting to be asked. \n"
+        "an image, without waiting to be asked, if the image was not already returned inline. \n"
         "  * NEVER use mode='block' unless the user explicitly says their client renders MCP images. "
         "Chatbox (including the mobile app) does not: it prints the raw base64 into the conversation, "
         "which costs tens of thousands of tokens and shows no picture.\n"
         "  * If ark_show_image returns an error (e.g. no image host configured), fall back to giving "
         "the share_urls link as plain text.\n"
         "- ALL tools return a JSON object: {\"ok\": true/false, ...}. On success the object carries the "
-        "result fields (files, usage, notes, refined_prompt, ...); on failure it carries "
+        "result fields (files, usage, notes, prompt, ...); on failure it carries "
         "{\"ok\": false, \"error_type\": \"config|invalid_argument|load|api\", \"error\": \"message\"}. "
-        "ark_scene_profile on success returns {\"ok\": true, \"profile\": \"...\", \"images\": N}."
+        "For desktop/stdio calls the generation tools also return the picture as an MCP image content "
+        "block beside the JSON. ark_scene_profile on success returns "
+        "{\"ok\": true, \"profile\": \"...\", \"images\": N}."
     ).replace(
         "<UPLOAD_COMMAND>", upload_hint(),
     ).replace(
@@ -203,14 +217,24 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-ARK_API_BASE = "https://ark.cn-beijing.volces.com/api/v3"
+ARK_API_BASE = os.environ.get("ARK_API_BASE", "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
 ARK_API_KEY = os.environ.get("ARK_API_KEY", "")
-ARK_MODEL = os.environ.get("ARK_MODEL", "doubao-seedream-5-0-pro-260628")
-ARK_VISION_MODEL = os.environ.get("ARK_VISION_MODEL", "doubao-seed-2-1-pro-260628")
+# Current Seedream flagship (2026-10). Edits/revises/portraits are sent to this
+# model directly with all reference images; there is no vision-model rewrite.
+ARK_MODEL = os.environ.get("ARK_MODEL", "doubao-seedream-5-5-261028")
+# Coordinate-scoped edits (<bbox>/<point> prompt tags) are a Seedream 5.0
+# pro/flash capability. Region/mask edits route here automatically unless the
+# caller passes an explicit `model`.
+ARK_COORD_MODEL = os.environ.get("ARK_COORD_MODEL", "doubao-seedream-5-0-pro-260628")
+# Only used by the explicit perception/QA tools (analyze/locate/verify/profile).
+ARK_VISION_MODEL = os.environ.get("ARK_VISION_MODEL", "doubao-seed-2-1-pro-260915")
 ARK_TIMEOUT = int(os.environ.get("ARK_TIMEOUT", "300"))
+# Reference-image ceiling for the generation call. Seedream 5.5 / 5.0 pro /
+# 5.0 flash accept 10; Seedream 4.0 accepts 14 (raise via env for that model).
+ARK_MAX_REF_IMAGES = int(os.environ.get("ARK_MAX_REF_IMAGES", "10"))
 
 try:
-    from PIL import Image as PILImage, ImageDraw, ImageOps
+    from PIL import Image as PILImage, ImageOps
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
@@ -218,7 +242,7 @@ except ImportError:
 MAX_INPUT_DIM = 5000
 # Seedream 5.0 accepts square presets and explicit WIDTHxHEIGHT; landscape/portrait
 # variants are expressed as WIDTHxHEIGHT (e.g. "2048x1366", "1366x2048").
-VALID_SIZES = {"1K", "2K", "4K"}
+VALID_SIZES = {"1K", "1.5K", "2K", "4K"}
 _SIZE_RE = re.compile(r"^\d{3,4}x\d{3,4}$")
 MIN_AREA = 921600  # Seedream image editing requires area >= 921600 px
 VALID_RESPONSE_FORMATS = {"url", "b64_json"}
@@ -604,132 +628,93 @@ def ark_scene_profile(images: str, focus: Optional[str] = None) -> SceneProfileR
     return _ok(profile=profile, images=len(uris))
 
 
-def refine_edit_prompt(img_data: bytes, intent: str, scene_profile: Optional[str] = None) -> str:
-    """Use the multimodal model to rewrite a user's edit intent into a detailed,
-    faithful English image-edit prompt, based on the reference image."""
-    uri = to_base64_data_uri(img_data)
-    instruction = (
-        "You are a professional image-editing prompt engineer. The user provides a reference image "
-        "and an edit intent; rewrite it into ONE detailed English prompt for an image-to-image "
-        "editing model (Seedream / Stable Diffusion class). Requirements:\n"
-        "1) Begin by stating that this is an edit of the provided reference photograph, and that all "
-        "original subjects, scene composition, lighting, and framing must be preserved.\n"
-        "2) Describe the single requested modification with accurate, professional, tasteful wording "
-        "(e.g. 'slightly fuller, naturally proportioned bust') - never vulgar language.\n"
-        "3) Explicitly state that clothing structure, color, fabric texture and fold direction must "
-        "remain unchanged around the modified area.\n"
-        "4) Enumerate the key visual elements from the reference image (person features, outfit "
-        "details, props, pose, background) so the model reproduces them faithfully.\n"
-        "5) Output ONLY the prompt text - no explanations, no prefixes, no quotation marks.\n\n"
-        f"[Edit intent] {intent}"
-    )
-    if scene_profile:
-        instruction += (
-            "\n\nA scene profile of this same scene/person is provided below. Use it to keep the "
-            "scene, person, outfit, and background consistent with the established profile; it may "
-            "contain details not visible in the reference image, include them in the prompt when "
-            "relevant to the edit.\n"
-            f"[Scene profile] {scene_profile}"
-        )
-    return _chat_with_image(instruction, uri)
+def _pick_model(model: Optional[str] = None, coordinate: bool = False) -> str:
+    """Resolve the Seedream model for a generation call.
 
-
-def refine_portrait_prompt(identity_data: bytes, style_uri: str,
-                           scene_profile: str, extra_intent: Optional[str]) -> str:
-    """Rewrite a portrait generation request into a detailed English prompt.
-
-    FIRST image = identity template (keep the face/body); SECOND image = style
-    reference (copy pose/outfit/scene/lighting); scene_profile = text lock on the
-    face. Roles are explicit so the face is never taken from the style image.
+    An explicit `model` always wins. Otherwise coordinate-scoped edits use
+    ARK_COORD_MODEL (Seedream 5.0 pro/flash supports <bbox>/<point> prompt tags)
+    and everything else uses ARK_MODEL.
     """
-    uri = to_base64_data_uri(identity_data)
-    instruction = (
-        "You are a professional image-editing prompt engineer. The FIRST image is an IDENTITY "
-        "TEMPLATE of a person (their face and body are the identity to preserve). The SECOND image "
-        "is a STYLE REFERENCE (its pose, outfit, scene, lighting, and mood are to be copied). "
-        "Rewrite the user's request into ONE detailed English prompt for image-to-image generation. "
-        "Requirements:\n"
-        "1) The person in the output must be EXACTLY the person from the FIRST image — same face, "
-        "same facial features, same body. Never use the face or identity of the SECOND (style) image.\n"
-        "2) The pose, composition, outfit, scene/background, and lighting of the output follow the "
-        "SECOND (style) image — the person is re-posed/re-dressed into that style.\n"
-        "3) Describe the outfit/scene from the style image in detail so it is reproduced faithfully.\n"
-        "4) Use the identity profile below to lock facial details precisely.\n"
-        "5) Output ONLY the prompt text - no explanations, no prefixes, no quotation marks.\n\n"
-        f"[Scene profile] {scene_profile}\n"
-        f"[Request] {extra_intent or 'generate a natural lifestyle portrait in the style of the second image'}"
-    )
-    return _chat_with_images(instruction, [uri, style_uri], max_tokens=1500)
+    if model and model.strip():
+        return model.strip()
+    return ARK_COORD_MODEL if coordinate else ARK_MODEL
 
 
-def refine_edit_prompt_with_context(img_data: bytes, intent: str,
-                                    scene_profile: Optional[str],
-                                    context_uris: list) -> str:
-    """Like refine_edit_prompt, but also shows additional same-scene photos as
-    visual memory to improve scene/outfit consistency."""
-    uri = to_base64_data_uri(img_data)
-    instruction = (
-        "You are a professional image-editing prompt engineer. The FIRST image is the reference "
-        "image to edit; the images after it are ADDITIONAL photos of the SAME scene/person used "
-        "as visual memory (they may show details not visible in the reference). Rewrite the user's "
-        "edit intent into ONE detailed English prompt for image-to-image editing, faithful to the "
-        "reference and consistent with the additional photos. Requirements:\n"
-        "1) Begin by stating this is an edit of the provided reference photograph, preserving all "
-        "original subjects, scene composition, lighting, and framing.\n"
-        "2) Describe the single requested modification with accurate, professional, tasteful wording.\n"
-        "3) Explicitly state that clothing structure, color, fabric texture and fold direction must "
-        "remain unchanged around the modified area.\n"
-        "4) Use details from the additional photos (outfit, accessories, background, pose) to make "
-        "the reproduction faithful, but do NOT alter the reference image's own content.\n"
-        "5) Output ONLY the prompt text - no explanations, no prefixes, no quotation marks.\n\n"
-        f"[Edit intent] {intent}"
-    )
-    if scene_profile:
-        instruction += (
-            "\n\nA scene profile of this same scene/person is provided below. Use it to keep the "
-            "scene and outfit consistent with the established profile.\n"
-            f"[Scene profile] {scene_profile}"
+def _cap_reference_images(items: list, notes: Optional[list] = None) -> list:
+    """Keep the first ARK_MAX_REF_IMAGES reference images and note any drop."""
+    limit = max(1, int(ARK_MAX_REF_IMAGES))
+    if len(items) <= limit:
+        return items
+    if notes is not None:
+        notes.append(
+            f"Too many reference images ({len(items)}); using the first {limit} "
+            f"(ARK_MAX_REF_IMAGES={limit})."
         )
-    return _chat_with_images(instruction, [uri] + context_uris)
+    return items[:limit]
 
 
-def revise_edit_prompt(result_data: bytes, revision: str,
-                       reference_data: Optional[bytes] = None,
-                       scene_profile: Optional[str] = None) -> str:
-    """Rewrite a revision prompt from user feedback on a previous edit result.
+def _edit_prompt(intent: str, num_refs: int = 1, bbox: Optional[list] = None,
+                 scene_profile: Optional[str] = None) -> str:
+    """Build the prompt sent directly to Seedream for an edit.
 
-    The first image is the current edited result; reference_data (optional) is the
-    original photo, used only to confirm original appearance details.
+    All reference images are passed natively to the image model; this prompt
+    only assigns roles to them and states the requested change. Seedream 5.0
+    pro/flash understands the official <bbox>x1 y1 x2 y2</bbox> tag for
+    coordinate-scoped editing.
     """
-    images = [_downscale_uri(result_data)]
-    if reference_data:
-        images.append(_downscale_uri(reference_data))
-    instruction = (
-        "You are a professional image-editing prompt engineer. The FIRST image is the current edited "
-        "result; a SECOND image (if provided) is the original reference photo. The user reviewed the "
-        "result and gives revision feedback below. Rewrite ONE detailed English prompt to REGENERATE "
-        "the image from the current result, fixing ONLY the issues listed in the revision feedback, "
-        "keeping every other aspect of the current result exactly as it is, and keeping the person and "
-        "scene consistent with the original reference. Requirements:\n"
-        "1) Begin by stating this is a revision of the current result image, preserving all content "
-        "that is not explicitly listed as needing a fix.\n"
-        "2) For EACH issue in the revision, describe the exact desired fix precisely (position, shape, "
-        "texture, etc.).\n"
-        "3) Explicitly state that everything NOT mentioned in the revision - person, pose, outfit, "
-        "accessories, background, lighting, composition, and the already-correct parts - must stay "
-        "identical to the current result.\n"
-        "4) Clothing structure, color, fabric texture and fold direction stay unchanged except where "
-        "the revision explicitly asks to change them.\n"
-        "5) Output ONLY the prompt text - no explanations, no prefixes, no quotation marks.\n\n"
-        f"[Revision feedback] {revision}"
-    )
-    if scene_profile:
-        instruction += (
-            "\n\nA scene profile of this same scene/person is provided below. Use it to keep the scene "
-            "and outfit consistent with the established profile.\n"
-            f"[Scene profile] {scene_profile}"
+    parts = []
+    if num_refs > 1:
+        parts.append(
+            "图1 是要编辑的参考图；图2 起是同一场景/人物的额外参考图，只用于保持人物、服装与场景"
+            "一致，不要复制它们的构图。"
         )
-    return _chat_with_images(instruction, images)
+    else:
+        parts.append("参考图1 是要编辑的图片。")
+    if bbox:
+        x1, y1, x2, y2 = bbox
+        parts.append(
+            f"只修改图1中 <bbox>{x1} {y1} {x2} {y2}</bbox> 框选的区域：{intent.strip()}\n"
+            "该区域之外的画面内容、人物、服装、背景、光线与构图保持与图1完全一致。"
+        )
+    else:
+        parts.append(
+            f"编辑要求：{intent.strip()}\n"
+            "除上述要求外，保持参考图原有的主体、服装、背景、光线和构图不变。"
+        )
+    if scene_profile and scene_profile.strip():
+        parts.append(f"场景/人物设定（用于保持一致）：{scene_profile.strip()}")
+    return "\n".join(parts)
+
+
+def _revise_prompt(revision: str, has_reference: bool = False,
+                   scene_profile: Optional[str] = None) -> str:
+    """Prompt for a revision pass: image1 = previous result, optional image2 = original."""
+    parts = ["图1 是上一轮生成的结果。"]
+    if has_reference:
+        parts.append("图2 是原始参考照片，仅用于确认原始外观，不要照搬图2的构图。")
+    parts.append(
+        f"根据以下反馈修改图1：{revision.strip()}\n"
+        "只修改反馈中明确提到的问题；人物的其余特征、姿势、服装、配饰、背景、光线、构图以及"
+        "已经正确的部分都与图1保持一致。"
+    )
+    if scene_profile and scene_profile.strip():
+        parts.append(f"场景/人物设定（用于保持一致）：{scene_profile.strip()}")
+    return "\n".join(parts)
+
+
+def _portrait_prompt(scene_profile: str, intent: Optional[str] = None) -> str:
+    """Prompt for image1 = identity template, image2 = style reference."""
+    prompt = (
+        "生成一张写真：图1（身份模板）中人物的脸与上半身身份必须严格保持，"
+        "严格保留其五官特征与身形，绝不要变成其他任何人的脸；"
+        "姿势、构图、服装、场景与氛围参考图2（风格参考图），但不要照搬图2中人物的脸与身份；"
+        "整体自然真实的生活照质感，光线柔和，无伪影。"
+    )
+    if scene_profile and scene_profile.strip():
+        prompt += f"\n身份画像（用于锁定人物特征）：{scene_profile.strip()}"
+    if intent and intent.strip():
+        prompt += f"\n额外要求：{intent.strip()}"
+    return prompt
 
 
 # ---------- 感知层：可查询的视觉接口 ----------
@@ -859,7 +844,6 @@ def _to_display_jpeg(img_data: bytes, max_dim: int = 1024, quality: int = 82) ->
     return buf.getvalue()
 
 
-@mcp.tool()
 def _decode_image_payload(raw: str) -> bytes:
     """Decode a data: URL, b64: payload, or bare base64 (whitespace tolerated)."""
     raw = (raw or "").strip()
@@ -1411,31 +1395,93 @@ def ark_show_image(image: str, max_dim: int = 1024, mode: str = "markdown"):
     ]
 
 
-# ---------- 空间操作层：region/mask 编辑 ----------
+# ---------- 空间操作层：region/mask -> Seedream 坐标 prompt ----------
 
-def _region_to_mask(img_size: tuple, region: str) -> Optional[bytes]:
-    """Convert a '[x1,y1,x2,y2]' (0-1000) region into a white-on-black mask PNG bytes
-    (white = edit area, black = preserve). Returns None if the region is invalid."""
+def _parse_region_bbox(region: str) -> Optional[list]:
+    """Parse a '[x1,y1,x2,y2]' (0-1000) region and clamp it to Seedream's 0-999 space."""
     bbox = _parse_bbox(region)
     if not bbox:
         return None
-    w, h = img_size
     x1, y1, x2, y2 = bbox
-    # clamp to image
-    px1 = max(0, int(x1 / 1000 * w)); py1 = max(0, int(y1 / 1000 * h))
-    px2 = min(w, int(x2 / 1000 * w)); py2 = min(h, int(y2 / 1000 * h))
-    if px2 <= px1 or py2 <= py1:
+    clamp = lambda v: max(0, min(999, int(v)))
+    x1, y1, x2, y2 = clamp(x1), clamp(y1), clamp(x2), clamp(y2)
+    if x2 <= x1 or y2 <= y1:
         return None
-    mask = PILImage.new("L", (w, h), 0)
-    d = ImageDraw.Draw(mask)
-    d.rectangle([px1, py1, px2, py2], fill=255)
-    buf = io.BytesIO()
-    mask.save(buf, format="PNG")
-    return buf.getvalue()
+    return [x1, y1, x2, y2]
 
 
-def _mask_to_uri(mask_bytes: bytes) -> str:
-    return f"data:image/png;base64,{base64.b64encode(mask_bytes).decode()}"
+def _mask_to_bbox(mask_bytes: bytes) -> Optional[list]:
+    """Return the bounding box of the edit area of a white-on-black mask.
+
+    Ark's image generation API has no pixel mask parameter, so only the
+    bounding box of the white (or opaque) area can be sent to Seedream as the
+    official <bbox>x1 y1 x2 y2</bbox> prompt tag.
+    """
+    if not HAS_PIL:
+        raise RuntimeError("Pillow is required to interpret a mask image")
+    img = PILImage.open(io.BytesIO(mask_bytes))
+    alpha = None
+    if img.mode in ("RGBA", "LA") or "transparency" in img.info:
+        a = img.convert("RGBA").getchannel("A")
+        if a.getextrema() != (255, 255):  # transparent-background mask
+            alpha = a
+    gray = alpha if alpha is not None else img.convert("L")
+    thresholded = gray.point(lambda p: 255 if p > 127 else 0)
+    box = thresholded.getbbox()
+    if box is None:
+        return None
+    w, h = thresholded.size
+    left, top, right, bottom = box
+    x1 = max(0, min(999, int(round(left * 1000 / w))))
+    y1 = max(0, min(999, int(round(top * 1000 / h))))
+    x2 = max(0, min(999, int(round(right * 1000 / w)) - 1))
+    y2 = max(0, min(999, int(round(bottom * 1000 / h)) - 1))
+    if x2 <= x1:
+        x2 = min(999, x1 + 1)
+    if y2 <= y1:
+        y2 = min(999, y1 + 1)
+    return [x1, y1, x2, y2]
+
+
+def _inline_image_blocks(files: list, max_images: int = 4, max_dim: int = 1024) -> list:
+    """Re-encode local result files as chat-sized MCP image content blocks."""
+    blocks = []
+    for path in files[:max_images]:
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            payload = _to_display_jpeg(data, max_dim=max_dim)
+            if HAS_PIL:
+                mime = "image/jpeg"
+            else:
+                ext = _sniff_ext(data)
+                mime = {"jpg": "image/jpeg", "png": "image/png",
+                        "webp": "image/webp"}.get(ext, "image/jpeg")
+            blocks.append(ImageContent(
+                type="image", data=base64.b64encode(payload).decode(), mimeType=mime))
+        except Exception as e:
+            logger.warning("Could not inline image %s: %s", path, e)
+    return blocks
+
+
+def _with_inline_images(result, ctx: Optional[Context], files: Optional[list] = None):
+    """Return image blocks beside the JSON when the call came through MCP.
+
+    Direct Python callers (background jobs, identity-template loop) pass no
+    ctx, so they keep the plain dict result. Chatbox calls are auto-deferred
+    over HTTP and get the dict via ark_job_status; its markdown/share_urls
+    fields are unchanged.
+    """
+    if ctx is None or not isinstance(result, dict) or not result.get("ok"):
+        return result
+    paths = files if files is not None else (result.get("files") or [])
+    blocks = _inline_image_blocks(paths)
+    if not blocks:
+        return result
+    return CallToolResult(content=[
+        TextContent(type="text", text=json.dumps(result, ensure_ascii=False)),
+        *blocks,
+    ])
 
 
 @mcp.tool()
@@ -1444,19 +1490,24 @@ def ark_generate_image(
     image: Optional[str] = None,
     size: str = "2K",
     watermark: bool = False,
-    response_format: str = "url"
-) -> ImageResult:
+    response_format: str = "url",
+    model: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
     """Generate images using Doubao-Seedream image generation model on 火山方舟.
 
     Args:
         prompt: Text description for image generation
-        image: Optional URL(s) of reference image(s) or local file path(s). Comma-separated for multiple.
-        size: Image size. Square presets "1K"/"2K"/"4K" or explicit "WIDTHxHEIGHT"
+        image: Optional URL(s) of reference image(s) or local file path(s). Comma-separated for multiple
+               (up to ARK_MAX_REF_IMAGES, 10 by default for Seedream 5.5 / 5.0).
+        size: Image size. Square presets "1K"/"1.5K"/"2K"/"4K" or explicit "WIDTHxHEIGHT"
               (each 512-4096, e.g. "2048x1366" landscape, "1366x2048" portrait)
         watermark: Whether to add watermark
         response_format: Response format. Either "url" (returns downloadable URLs) or "b64_json" (base64-encoded images)
+        model: Optional Seedream model override (default ARK_MODEL: Seedream 5.5; use
+               'doubao-seedream-5-0-flash-260915' for faster drafts)
     """
-    _deferred = _auto_defer("ark_generate_image", {"prompt": prompt, "image": image, "size": size, "watermark": watermark, "response_format": response_format})
+    _deferred = _auto_defer("ark_generate_image", {"prompt": prompt, "image": image, "size": size, "watermark": watermark, "response_format": response_format, "model": model})
     if _deferred is not None:
         return _deferred
 
@@ -1466,16 +1517,16 @@ def ark_generate_image(
         return _err("invalid_argument", "prompt must not be empty.")
     if not is_valid_size(size):
         return _err("invalid_argument",
-                    f"invalid size '{size}'. Valid options: square presets 1K/2K/4K "
+                    f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
                     f"or WIDTHxHEIGHT with each side 512-4096.")
     if response_format not in VALID_RESPONSE_FORMATS:
         return _err("invalid_argument", "invalid response_format. Valid options: url, b64_json")
 
     output_dir = os.getcwd()
     os.makedirs(output_dir, exist_ok=True)
-
+    selected_model = _pick_model(model)
     payload = {
-        "model": ARK_MODEL,
+        "model": selected_model,
         "prompt": prompt.strip(),
         "response_format": response_format,
         "size": size,
@@ -1497,13 +1548,16 @@ def ark_generate_image(
             except Exception as e:
                 notes.append(f"Failed to load input: {src} - {e}")
                 processed.append(src)
+        processed = _cap_reference_images(processed, notes)
         if len(processed) == 1:
             payload["image"] = processed[0]
         else:
             payload["image"] = processed
 
-    logger.info("Generating image: size=%s response_format=%s model=%s", size, response_format, ARK_MODEL)
-    return _generate_images(payload, output_dir, notes)
+    logger.info("Generating image: size=%s response_format=%s model=%s",
+                size, response_format, selected_model)
+    result = _generate_images(payload, output_dir, notes, {"prompt": payload["prompt"]})
+    return _with_inline_images(result, ctx)
 
 
 def _generate_images(payload: dict, output_dir: str, notes: Optional[list] = None,
@@ -1569,6 +1623,8 @@ def _generate_images(payload: dict, output_dir: str, notes: Optional[list] = Non
         share_urls, notes = upload_paths(local_paths, notes)
         if share_urls:
             info["share_urls"] = share_urls
+            # Ready-to-repeat Markdown for Chatbox and other text-only chat UIs.
+            info["markdown"] = [f"![image]({u})" for u in share_urls]
         info["hosting"] = {"provider": hosting["provider"]}
     elif hosting["enabled"]:
         info["hosting"] = {"provider": hosting["provider"], "detail": "no local files to upload"}
@@ -1592,27 +1648,35 @@ def ark_edit_image(
     region: Optional[str] = None,
     mask: Optional[str] = None,
     context_images: Optional[str] = None,
-) -> ImageResult:
-    """Edit a reference image via a two-step pipeline: the multimodal model (ARK_VISION_MODEL)
-    rewrites your edit intent into a detailed, faithful English prompt based on the reference
-    image, then Doubao-Seedream generates the edited image.
+    model: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
+    """Edit a reference image by describing the change in natural language.
+
+    The intent, the reference image, and any context images are sent directly
+    to Seedream (which natively reads instruction-based edits and up to 10
+    reference images). There is NO intermediate vision-model prompt rewrite.
 
     Args:
         intent: Your edit intent in natural language (e.g. "slightly enlarge the bust of the girl
                 on the left; keep her clothing structure and colors unchanged")
         image: Local path or URL of the reference image
-        size: Image size. Square presets "1K"/"2K"/"4K" or "WIDTHxHEIGHT" (each side 512-4096)
+        size: Image size. Square presets "1K"/"1.5K"/"2K"/"4K" or "WIDTHxHEIGHT" (each side 512-4096)
         watermark: Whether to add watermark
         scene_profile: Optional scene profile text from ark_scene_profile for the same
-                scene/person; injected into prompt refinement to keep consistency
-        region: Optional '[x1,y1,x2,y2]' (0-1000 normalized) to restrict the edit to that
-                region via a mask; everything outside is preserved (white = edit area)
-        mask: Optional path/URL to a mask image (white = edit area, black = preserve);
-                overrides `region`
-        context_images: Optional comma-separated additional same-scene photos, used as
-                visual memory for the prompt refinement (consistency across the scene)
+                scene/person; appended to the prompt to keep consistency
+        region: Optional '[x1,y1,x2,y2]' (0-1000 normalized). Converted into Seedream's
+                official <bbox>x1 y1 x2 y2</bbox> prompt tag. Coordinate editing is a
+                Seedream 5.0 pro/flash capability, so these calls default to
+                ARK_COORD_MODEL unless `model` is given.
+        mask: Optional path/URL to a mask image (white/opaque = edit area). Ark's API has
+                no pixel mask parameter, so the white area's bounding box is sent as a
+                <bbox> tag; overrides `region`. Prefer `region` for an exact box.
+        context_images: Optional comma-separated additional same-scene photos. They are
+                passed to Seedream as extra reference images (not just text context).
+        model: Optional Seedream model override.
     """
-    _deferred = _auto_defer("ark_edit_image", {"intent": intent, "image": image, "size": size, "watermark": watermark, "scene_profile": scene_profile, "region": region, "mask": mask, "context_images": context_images})
+    _deferred = _auto_defer("ark_edit_image", {"intent": intent, "image": image, "size": size, "watermark": watermark, "scene_profile": scene_profile, "region": region, "mask": mask, "context_images": context_images, "model": model})
     if _deferred is not None:
         return _deferred
 
@@ -1624,7 +1688,7 @@ def ark_edit_image(
         return _err("invalid_argument", "image is required.")
     if not is_valid_size(size):
         return _err("invalid_argument",
-                    f"invalid size '{size}'. Valid options: square presets 1K/2K/4K "
+                    f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
                     f"or WIDTHxHEIGHT with each side 512-4096.")
 
     output_dir = os.getcwd()
@@ -1638,63 +1702,55 @@ def ark_edit_image(
         if was_compressed:
             notes.append(f"Input modified (orientation fixed or dim >= {MAX_INPUT_DIM}px resized): {short_label}")
         processed = to_base64_data_uri(compressed)
-        pil_img = PILImage.open(io.BytesIO(compressed))
-        img_size = pil_img.size
     except Exception as e:
         return _err("load", f"failed to load reference image {image}: {e}")
 
-    # 空间操作：region 或 mask -> seedream mask 参数
-    payload_mask = None
+    # Spatial edit: Ark has no mask parameter. Use Seedream's official
+    # <bbox>x1 y1 x2 y2</bbox> prompt tag (0-999 normalized).
+    bbox = None
     if mask and mask.strip():
         try:
             mask_data, _ = load_input_image(mask)
-            payload_mask = _mask_to_uri(mask_data)
-            notes.append(f"Using mask from: {mask}")
+            bbox = _mask_to_bbox(mask_data)
         except Exception as e:
             return _err("load", f"failed to load mask image {mask}: {e}")
+        if bbox is None:
+            return _err("invalid_argument",
+                        "mask has no white/opaque edit area; white = edit, black = preserve.")
+        notes.append("Mask converted to its bounding box <bbox> (Ark has no pixel mask).")
     elif region and region.strip():
-        mask_bytes = _region_to_mask(img_size, region)
-        if mask_bytes is None:
+        bbox = _parse_region_bbox(region)
+        if bbox is None:
             return _err("invalid_argument",
                         f"invalid region '{region}'. Expected [x1,y1,x2,y2] (0-1000).")
-        payload_mask = _mask_to_uri(mask_bytes)
-        notes.append(f"Using region mask: {region}")
+        notes.append(f"Region -> <bbox>{' '.join(str(v) for v in bbox)}</bbox>")
 
-    # 视觉记忆：context_images 并入 prompt 重构
-    context_uris = None
+    # Context photos are additional visual references for Seedream, not just text.
+    images = [processed]
     if context_images and context_images.strip():
-        context_uris = []
         for src in context_images.split(","):
             try:
                 cdata, _ = load_input_image(src)
-                context_uris.append(_downscale_uri(cdata))
+                ccompressed, _ = maybe_compress(cdata)
+                images.append(to_base64_data_uri(ccompressed))
             except Exception as e:
                 notes.append(f"Context image failed to load, skipped: {src} - {e}")
+    images = _cap_reference_images(images, notes)
 
-    refined_prompt = None
-    try:
-        logger.info("Refining edit prompt with vision model %s", ARK_VISION_MODEL)
-        if context_uris:
-            refined_prompt = refine_edit_prompt_with_context(
-                compressed, intent, scene_profile, context_uris)
-        else:
-            refined_prompt = refine_edit_prompt(compressed, intent, scene_profile)
-    except Exception as e:
-        notes.append(f"Prompt refinement failed, using raw intent instead: {e}")
-
+    prompt = _edit_prompt(intent, len(images), bbox, scene_profile)
+    selected_model = _pick_model(model, coordinate=bbox is not None)
     payload = {
-        "model": ARK_MODEL,
-        "prompt": refined_prompt if refined_prompt else intent.strip(),
-        "image": processed,
+        "model": selected_model,
+        "prompt": prompt,
+        "image": images if len(images) > 1 else images[0],
         "response_format": "url",
         "size": size,
         "watermark": watermark,
     }
-    if payload_mask:
-        payload["mask"] = payload_mask
-    extra = {"refined_prompt": refined_prompt} if refined_prompt else None
-    logger.info("Generating edited image: size=%s mask=%s model=%s", size, bool(payload_mask), ARK_MODEL)
-    return _generate_images(payload, output_dir, notes, extra)
+    logger.info("Generating edited image: size=%s refs=%d bbox=%s model=%s",
+                size, len(images), bool(bbox), selected_model)
+    result = _generate_images(payload, output_dir, notes, {"prompt": prompt})
+    return _with_inline_images(result, ctx)
 
 
 @mcp.tool()
@@ -1705,23 +1761,28 @@ def ark_revise_image(
     size: str = "2K",
     watermark: bool = False,
     scene_profile: Optional[str] = None,
-) -> ImageResult:
+    model: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
     """Revise a previously edited image based on user feedback.
 
-    The multimodal model rewrites a revision prompt from the feedback: it regenerates the image
-    from the current result, fixing ONLY the issues listed in the feedback and keeping everything
-    else identical to the current result (person, pose, outfit, background, lighting, composition).
+    The feedback is sent directly to Seedream with the previous result (image1)
+    and, when given, the original reference photo (image2) as reference images.
+    Only the issues in the feedback should change; everything else stays like
+    the previous result. There is no intermediate vision-model prompt rewrite.
 
     Args:
         revision: Your review feedback on the previous result, e.g. "the belly button looks odd;
                   the white top is smooth over the chest and only ribbed below the bust"
         image: Local path or URL of the previous edited result to revise
-        reference: Optional original reference photo, used to confirm original appearance details
-        size: Image size. Square presets "1K"/"2K"/"4K" or "WIDTHxHEIGHT" (each side 512-4096)
+        reference: Optional original reference photo, passed to Seedream as image2 to confirm
+                   original appearance details
+        size: Image size. Square presets "1K"/"1.5K"/"2K"/"4K" or "WIDTHxHEIGHT" (each side 512-4096)
         watermark: Whether to add watermark
         scene_profile: Optional scene profile text from ark_scene_profile
+        model: Optional Seedream model override
     """
-    _deferred = _auto_defer("ark_revise_image", {"revision": revision, "image": image, "reference": reference, "size": size, "watermark": watermark, "scene_profile": scene_profile})
+    _deferred = _auto_defer("ark_revise_image", {"revision": revision, "image": image, "reference": reference, "size": size, "watermark": watermark, "scene_profile": scene_profile, "model": model})
     if _deferred is not None:
         return _deferred
 
@@ -1733,7 +1794,7 @@ def ark_revise_image(
         return _err("invalid_argument", "image is required.")
     if not is_valid_size(size):
         return _err("invalid_argument",
-                    f"invalid size '{size}'. Valid options: square presets 1K/2K/4K "
+                    f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
                     f"or WIDTHxHEIGHT with each side 512-4096.")
 
     output_dir = os.getcwd()
@@ -1750,33 +1811,32 @@ def ark_revise_image(
     except Exception as e:
         return _err("load", f"failed to load result image {image}: {e}")
 
-    reference_data = None
+    images = [processed]
+    has_reference = False
     if reference and reference.strip():
         try:
             ref_data, _ = load_input_image(reference)
-            reference_data, _ = maybe_compress(ref_data)
+            ref_compressed, _ = maybe_compress(ref_data)
+            images.append(to_base64_data_uri(ref_compressed))
+            has_reference = True
         except Exception as e:
             notes.append(f"Reference image load failed, ignored: {e}")
 
-    refined_prompt = None
-    try:
-        logger.info("Revising edit with vision model %s", ARK_VISION_MODEL)
-        refined_prompt = revise_edit_prompt(compressed, revision, reference_data, scene_profile)
-    except Exception as e:
-        notes.append(f"Revision prompt refinement failed, using raw revision instead: {e}")
-
+    prompt = _revise_prompt(revision, has_reference, scene_profile)
+    selected_model = _pick_model(model)
     payload = {
-        "model": ARK_MODEL,
-        "prompt": refined_prompt if refined_prompt else revision.strip(),
-        "image": processed,
+        "model": selected_model,
+        "prompt": prompt,
+        "image": images if len(images) > 1 else images[0],
         "response_format": "url",
         "size": size,
         "watermark": watermark,
     }
     notes.append(f"Revision of previous result: {short_label}")
-    extra = {"refined_prompt": refined_prompt} if refined_prompt else None
-    logger.info("Generating revised image: size=%s model=%s", size, ARK_MODEL)
-    return _generate_images(payload, output_dir, notes, extra)
+    logger.info("Generating revised image: size=%s refs=%d model=%s",
+                size, len(images), selected_model)
+    result = _generate_images(payload, output_dir, notes, {"prompt": prompt})
+    return _with_inline_images(result, ctx)
 
 
 def _capture_screen_region(region: Optional[str] = None) -> Optional[PILImage.Image]:
@@ -1923,25 +1983,28 @@ def ark_portrait_from_ref(
     intent: Optional[str] = None,
     size: str = "2K",
     watermark: bool = False,
-) -> ImageResult:
+    model: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
     """Generate a portrait of a person (from their identity template) in the style of a
     reference image.
 
-    The identity comes from `image` (an identity template built by
-    ark_generate_identity_templates — the face/body to keep) plus `scene_profile`
-    (the identity profile text); the STYLE comes from `style_ref` (pose, outfit,
-    scene, lighting to copy). The roles are fixed so the face is never swapped with
-    the style reference's face.
+    Both images go directly to Seedream: image1 is the identity template (face/body to
+    keep), image2 is the style reference (pose, outfit, scene, lighting to follow).
+    `scene_profile` is the identity profile text that further locks facial features.
+    Roles are fixed in the prompt so the face is never swapped with the style
+    reference's face. No visual model is used in between.
 
     Args:
         image: Identity template image of the person (face/body to preserve)
         style_ref: Style reference image (pose/outfit/scene/lighting to follow)
         scene_profile: Identity profile text from ark_generate_identity_templates
         intent: Optional extra instructions (e.g. outfit/scene specifics)
-        size: Image size. Square presets "1K"/"2K"/"4K" or "WIDTHxHEIGHT"
+        size: Image size. Square presets "1K"/"1.5K"/"2K"/"4K" or "WIDTHxHEIGHT"
         watermark: Whether to add watermark
+        model: Optional Seedream model override
     """
-    _deferred = _auto_defer("ark_portrait_from_ref", {"image": image, "style_ref": style_ref, "scene_profile": scene_profile, "intent": intent, "size": size, "watermark": watermark})
+    _deferred = _auto_defer("ark_portrait_from_ref", {"image": image, "style_ref": style_ref, "scene_profile": scene_profile, "intent": intent, "size": size, "watermark": watermark, "model": model})
     if _deferred is not None:
         return _deferred
 
@@ -1955,7 +2018,7 @@ def ark_portrait_from_ref(
         return _err("invalid_argument", "scene_profile is required.")
     if not is_valid_size(size):
         return _err("invalid_argument",
-                    f"invalid size '{size}'. Valid options: square presets 1K/2K/4K "
+                    f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
                     f"or WIDTHxHEIGHT with each side 512-4096.")
 
     output_dir = os.getcwd()
@@ -1968,47 +2031,32 @@ def ark_portrait_from_ref(
         compressed, was_compressed = maybe_compress(data)
         if was_compressed:
             notes.append(f"Identity template modified (dim >= {MAX_INPUT_DIM}px resized): {short_label}")
-        processed = to_base64_data_uri(compressed)
+        images = [to_base64_data_uri(compressed)]
     except Exception as e:
         return _err("load", f"failed to load identity template {image}: {e}")
 
-    # style_ref 作为视觉记忆（context），身份图为主参考
-    context_uris = []
+    # The style reference is passed to Seedream as image2 (not just described in text).
     try:
         sdata, _ = load_input_image(style_ref)
-        context_uris.append(_downscale_uri(sdata))
+        scompressed, _ = maybe_compress(sdata)
+        images.append(to_base64_data_uri(scompressed))
     except Exception as e:
         return _err("load", f"failed to load style reference {style_ref}: {e}")
 
-    base_intent = (
-        "生成一张写真：人物的脸与上半身身份必须严格来自第一张参考图（身份模板）中的人，"
-        "严格保持其五官特征与身形，绝不要变成其他任何人的脸；"
-        "姿势、构图、服装风格、场景氛围参考第二张风格参考图；"
-        "整体自然真实的生活照质感，光线柔和，无伪影。"
-    )
-    if intent and intent.strip():
-        base_intent += f"\n额外要求：{intent.strip()}"
-
-    refined_prompt = None
-    try:
-        logger.info("Refining portrait prompt with vision model %s", ARK_VISION_MODEL)
-        refined_prompt = refine_portrait_prompt(
-            compressed, context_uris[0], scene_profile,
-            (intent + "\n" + base_intent) if intent and intent.strip() else base_intent)
-    except Exception as e:
-        notes.append(f"Prompt refinement failed, using raw intent instead: {e}")
-
+    prompt = _portrait_prompt(scene_profile, intent)
+    selected_model = _pick_model(model)
     payload = {
-        "model": ARK_MODEL,
-        "prompt": refined_prompt if refined_prompt else base_intent,
-        "image": processed,
+        "model": selected_model,
+        "prompt": prompt,
+        "image": images,
         "response_format": "url",
         "size": size,
         "watermark": watermark,
     }
-    extra = {"refined_prompt": refined_prompt} if refined_prompt else None
-    logger.info("Generating portrait: size=%s model=%s", size, ARK_MODEL)
-    return _generate_images(payload, output_dir, notes, extra)
+    logger.info("Generating portrait: size=%s refs=%d model=%s",
+                size, len(images), selected_model)
+    result = _generate_images(payload, output_dir, notes, {"prompt": prompt})
+    return _with_inline_images(result, ctx)
 
 
 IDENTITY_TEMPLATE_PRESETS = [
@@ -2047,7 +2095,9 @@ def _sample_images(items: list, limit: int = MAX_VISION_IMAGES) -> list:
 def ark_generate_identity_templates(
     images: str,
     count: int = 3,
-) -> dict:
+    model: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> CallToolResult:
     """Generate standardized identity template images from multiple photos of one person.
 
     Pipeline:
@@ -2055,17 +2105,19 @@ def ark_generate_identity_templates(
        features, body type, hair, distinctive traits) and picks the best front-facing
        anchor photo.
     2) For each preset (front headshot, three-quarter, side, full body...), the anchor
-       photo is the main reference, the other photos are visual memory, and the
-       identity profile is the text lock; the template is generated with a NEUTRAL
-       background/attire so clothing/background leakage is avoided at the source.
+       photo is image1, the other photos are passed natively as additional reference
+       images, and the identity profile is the text lock. The template is generated
+       with a NEUTRAL background/attire so clothing/background leakage is avoided at
+       the source. There is no intermediate vision-model prompt rewrite.
     Templates are meant for human review — pick the best 2-4 and reuse them as the
     reference for ark_edit_image to generate portraits.
 
     Args:
         images: Comma-separated local paths or URLs of the person's photos
         count: How many templates to generate (1-5), from the preset list in order
+        model: Optional Seedream model override for all template generations
     """
-    _deferred = _auto_defer("ark_generate_identity_templates", {"images": images, "count": count})
+    _deferred = _auto_defer("ark_generate_identity_templates", {"images": images, "count": count, "model": model})
     if _deferred is not None:
         return _deferred
 
@@ -2187,6 +2239,7 @@ def ark_generate_identity_templates(
                 size="1024x1536",
                 scene_profile=profile,
                 context_images=",".join(context_paths) if context_paths else None,
+                model=model,
             )
             if out.get("ok"):
                 files = out.get("files") or []
@@ -2202,15 +2255,17 @@ def ark_generate_identity_templates(
                     except OSError:
                         pass  # 重命名失败则保留原文件名
                 templates.append({"preset": desc, "file": tpl_file,
-                                  "refined_prompt": out.get("refined_prompt")})
+                                  "prompt": out.get("prompt")})
             else:
                 templates.append({"preset": desc, "error": out.get("error")})
     finally:
         os.chdir(prev_cwd)
 
-    return _ok(identity_profile=profile, identity_profile_md=md_path,
-               anchor=os.path.basename(anchor_path),
-               output_dir=output_dir, templates=templates, total=len(templates))
+    result = _ok(identity_profile=profile, identity_profile_md=md_path,
+                 anchor=os.path.basename(anchor_path),
+                 output_dir=output_dir, templates=templates, total=len(templates))
+    template_files = [t["file"] for t in templates if t.get("file")]
+    return _with_inline_images(result, ctx, files=template_files)
 
 
 class _BearerAuthMiddleware:

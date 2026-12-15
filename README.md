@@ -4,37 +4,51 @@ MCP server for 火山方舟 (Volcano Ark) **Doubao-Seedream** image generation a
 
 A single-file [MCP](https://modelcontextprotocol.io) server that lets any MCP client
 (model hosts like Claude, ZCode, etc.) generate and edit images through Volcano Ark's
-Seedream image models — with a vision model used to read reference images and write
-faithful, detailed prompts.
+Seedream image models. Generation and editing call Seedream directly with all
+reference images; a vision model is used only by the explicit perception/QA tools.
 
 > **Design intent** — *give a smart blind model multimodal superpowers.*
-> Most coding agents are text-only: they cannot see the images in your workspace, so
-> they cannot edit them. This server acts as their eyes and hands — the vision model
-> describes what is in a photo, the editing model redraws it, and the agent only ever
-> deals with text (a path, an intent, a returned JSON). That way a model with zero
-> vision capability can still "look at" and modify images as if it could see them.
+> Most coding agents are text-only: they cannot see the images in their workspace, so
+> they cannot edit them. This server acts as their eyes and hands — Seedream natively
+> understands the image(s) plus your instruction, and the agent only ever deals with
+> text (a path, an intent, a returned JSON). For "looking", the vision tools
+> (`ark_analyze_image`, `ark_verify_edit`, ...) answer questions about images.
 
 ## Features
 
 - **Text-to-image** and **image-to-image** generation (`ark_generate_image`).
-- **Intent-driven editing** (`ark_edit_image`): describe the change in natural language;
-  a vision model rewrites it into a detailed English prompt, then Seedream renders.
+- **Direct intent-driven editing** (`ark_edit_image`): describe the change in natural
+  language; the intent and all reference images (up to 10) are sent straight to
+  Seedream. No intermediate prompt rewrite.
+- **Multi-image consistency**: `context_images` and `reference` are passed to Seedream
+  as additional reference images, not just text hints.
 - **Revision loop** (`ark_revise_image`): pass your review feedback on a previous result;
   only the listed issues are fixed, everything else is preserved.
 - **Scene profiles** (`ark_scene_profile`): build a reusable description from multiple
   photos of the same scene/person, then pass it into edits for consistency.
+- **Coordinate-scoped edits**: `region` / `mask` are translated into Seedream's
+  `<bbox>x1 y1 x2 y2</bbox>` prompt tag (5.0 pro/flash coordinate editing).
 - EXIF rotation correction, large-image downscaling, retries with backoff, and
   structured JSON responses (`ok` / `error_type`).
+- **Inline images**: on stdio/desktop sessions, generation results include the picture
+  as an MCP image content block beside the JSON.
 - **Optional image hosting**: upload results to a private bucket and return
-  time-limited signed URLs, so images can be opened from a phone or a chat
-  channel that only renders text. Disabled unless you configure it.
+  time-limited signed URLs plus ready-to-use `markdown` lines, so images render from a
+  phone or a chat channel that only renders text (Chatbox). Disabled unless you
+  configure it.
 
 ## Models
 
 | Role | Model | Override env var |
 |---|---|---|
-| Generation / editing | `doubao-seedream-5-0-pro-260628` | `ARK_MODEL` |
-| Vision (prompt writing, profiles, revisions) | `doubao-seed-2-1-pro-260628` | `ARK_VISION_MODEL` |
+| Generation / editing | `doubao-seedream-5-5-261028` | `ARK_MODEL` |
+| Coordinate-scoped edits (`region` / `mask`) | `doubao-seedream-5-0-pro-260628` | `ARK_COORD_MODEL` |
+| Vision (perception / QA / profiles) | `doubao-seed-2-1-pro-260915` | `ARK_VISION_MODEL` |
+
+For faster drafts, pass `model="doubao-seedream-5-0-flash-260915"` (or set
+`ARK_MODEL`) — reliable per-call. Reference-image limits: Seedream 5.5 / 5.0
+pro / 5.0 flash accept 10 images; Seedream 4.0 accepts 14 (set
+`ARK_MAX_REF_IMAGES=14`).
 
 ## Requirements
 
@@ -55,9 +69,12 @@ Environment variables:
 | Variable | Default | Description |
 |---|---|---|
 | `ARK_API_KEY` | *(required)* | Volcano Ark API key |
-| `ARK_MODEL` | `doubao-seedream-5-0-pro-260628` | Generation model |
-| `ARK_VISION_MODEL` | `doubao-seed-2-1-pro-260628` | Vision (chat) model |
+| `ARK_API_BASE` | `https://ark.cn-beijing.volces.com/api/v3` | Ark API base URL (override for proxies/tests) |
+| `ARK_MODEL` | `doubao-seedream-5-5-261028` | Generation/editing model |
+| `ARK_COORD_MODEL` | `doubao-seedream-5-0-pro-260628` | Model used automatically for `region`/`mask` edits (`<bbox>` prompt tags) |
+| `ARK_VISION_MODEL` | `doubao-seed-2-1-pro-260915` | Vision (chat) model, used only by explicit perception/QA tools |
 | `ARK_TIMEOUT` | `300` | Generation request timeout (s) |
+| `ARK_MAX_REF_IMAGES` | `10` | Max reference images sent per generation call |
 
 ### Optional image hosting
 
@@ -105,6 +122,13 @@ v1 endpoint is retired.
 
 > The server also exposes a full usage manual through MCP `instructions` (returned on
 > `initialize`) — clients/models that read it can use the tools without extra docs.
+
+> **Tool-call timeout**: some hosts cancel a silent tool call (for example the DeepSeek
+> Harness MCP client defaults to 60 s, configured as `toolCallTimeoutMs`). A Seedream
+> 5.5 2K edit can take longer. Raise that per-server timeout to 180–300 s if your host
+> offers one; otherwise use the HTTP transport, where long tools auto-defer to a job
+> and are polled with `ark_job_status`. The old mandatory vision rewrite (15–80 s) and
+> the extra `ark_show_image` round trip are gone, so most calls now fit under 60 s.
 
 ## Remote setup (HTTP transport)
 
@@ -252,6 +276,13 @@ the picture, uploads it via the configured image host, and returns a line like
 renders the picture inline. `mode="block"` exists for clients that genuinely
 render MCP images — do not use it with Chatbox.
 
+Hosts that do render MCP image content (local stdio sessions) now get the generated
+image inline from the generation tools themselves. On HTTP/Chatbox the call is
+auto-deferred to a job, and the completed result includes `markdown` lines whenever
+image hosting is configured — repeat those directly and skip the extra
+`ark_show_image` call. Keep `ark_show_image` for local files that were not generated
+by this server, or when you want the smaller 1024px re-encoded copy.
+
 ### Cloudflare Tunnel (worked example)
 
 Prerequisites: a domain whose nameservers point at Cloudflare, and `cloudflared`.
@@ -341,23 +372,28 @@ env = { ARK_API_KEY = "ark-..." }
 | `ark_scene_profile` | Build a scene profile from multiple same-scene photos | `images`, `focus` |
 | `ark_analyze_image` | Ask a targeted question about an image (or a region) | `image`, `query`, `region` |
 | `ark_locate_object` | Locate an object, returning a bounding box | `image`, `object_desc` |
-| `ark_edit_image` | Edit a single reference image from an intent | `intent`, `image`, `size`, `scene_profile`, `region`, `mask`, `context_images` |
-| `ark_revise_image` | Iterate on a previous result from feedback | `revision`, `image`, `reference`, `size`, `scene_profile` |
+| `ark_edit_image` | Edit a reference image directly (intent + all reference images go to Seedream) | `intent`, `image`, `size`, `scene_profile`, `region`, `mask`, `context_images`, `model` |
+| `ark_revise_image` | Iterate on a previous result from feedback (previous result + original sent to Seedream) | `revision`, `image`, `reference`, `size`, `scene_profile`, `model` |
 | `ark_capture_screen` | Capture the screen (or a region) as a PNG | `region`, `max_dim` |
 | `ark_verify_edit` | Verify an edit against the original + intent (QA loop) | `original`, `edited`, `intent` |
-| `ark_generate_identity_templates` | Build standardized identity template images from many photos | `images`, `count` |
-| `ark_generate_image` | Direct text/image-to-image generation | `prompt`, `image`, `size`, `response_format` |
+| `ark_generate_identity_templates` | Build standardized identity template images from many photos | `images`, `count`, `model` |
+| `ark_generate_image` | Direct text/image-to-image generation | `prompt`, `image`, `size`, `response_format`, `model` |
 
 ### Spatial & memory features
 
 - **Region-scoped edits**: pass `region="[x1,y1,x2,y2]"` (0-1000 normalized) to
-  `ark_edit_image` to restrict the change to that area — a mask is generated
-  (white = edit area) and everything outside is preserved.
-- **Custom mask**: pass `mask=<path/url>` to `ark_edit_image` for a hand-drawn mask
-  (white = edit, black = preserve).
+  `ark_edit_image`. It is converted into Seedream's official
+  `<bbox>x1 y1 x2 y2</bbox>` prompt tag (0-999) and routed to `ARK_COORD_MODEL`
+  (Seedream 5.0 pro/flash support coordinate editing; 5.5 does not). Ark's image API
+  has no pixel mask, so "outside the box stays unchanged" is an instruction to the
+  model, not a hard mask.
+- **Custom mask**: pass `mask=<path/url>` to `ark_edit_image` (white/opaque = edit,
+  black/transparent = preserve). Only the white area's bounding box can be sent, as
+  the same `<bbox>` tag; prefer `region` when an exact box is enough.
 - **Visual memory**: pass `context_images="a.jpg,b.jpg"` (same-scene photos) to
-  `ark_edit_image`; they are shown to the vision model during prompt refinement so
+  `ark_edit_image`; they are now passed to Seedream as extra reference images, so
   outfit/scene details stay consistent even when the reference is cropped or blurry.
+  (Previously they only reached the vision model's text rewrite.)
 - **QA loop**: after an edit, `ark_verify_edit(original, edited, intent)` returns
   `{passed, reasons, summary}` so the caller can decide whether to retry.
 
@@ -391,10 +427,11 @@ feature, but with leakage control):
    (facial features, body, hair, distinctive traits), and picks the best
    front-facing **anchor** photo.
 2. For each preset (front headshot, three-quarter, side, full body, smiling),
-   the anchor is the main reference + the other photos are visual memory +
-   the identity profile is the text lock — generated with a **neutral light-grey
-   background and plain white top**, so clothing/background leakage is avoided
-   at the source (the Doubao approach's known weakness).
+   the anchor is image1, the other photos are passed natively as additional
+   reference images, and the identity profile is the text lock — generated with a
+   **neutral light-grey background and plain white top**, so clothing/background
+   leakage is avoided at the source (the Doubao approach's known weakness). There is
+   no vision-model prompt rewrite in the generation step.
 3. **Human review**: pick the best 2-4 templates, then reuse them as
    `image` (with `scene_profile=identity_profile`) in `ark_edit_image` to
    generate portraits of that person in any outfit/scene.
@@ -412,18 +449,27 @@ feature, but with leakage control):
 
 ### Size constraint
 
-`size` accepts the square presets `1K` / `2K` / `4K`, or an explicit `WIDTHxHEIGHT`
-where each side is 512–4096 **and** the area is ≥ 921600 px (Seedream's editing
-minimum). Portrait phone photos are common — use e.g. `1024x1536`.
+`size` accepts the square presets `1K` / `1.5K` / `2K` / `4K`, or an explicit
+`WIDTHxHEIGHT` where each side is 512–4096 **and** the area is ≥ 921600 px (Seedream's
+editing minimum). Portrait phone photos are common — use e.g. `1024x1536`. Supported
+sizes and features differ by model, so override `model` when the default does not fit.
 
 ### Responses
 
 All tools return a JSON object:
 
-- Success: `{"ok": true, "files": [...], "usage": {...}, "notes": [...], "refined_prompt": "..."}`
-  (`refined_prompt` is the prompt the vision model actually wrote — check it to verify
-  intent fidelity).
+- Success: `{"ok": true, "files": [...], "usage": {...}, "notes": [...], "prompt": "..."}`
+  (`prompt` is the exact prompt sent to Seedream — check it to verify intent fidelity).
 - Failure: `{"ok": false, "error_type": "config|invalid_argument|load|api", "error": "..."}`
+
+On stdio/desktop MCP calls, the generation tools (`ark_generate_image`,
+`ark_edit_image`, `ark_revise_image`, `ark_portrait_from_ref`,
+`ark_generate_identity_templates`) also return the resulting image(s) as MCP image
+content blocks beside the JSON text. Python/direct callers and background-job results
+keep the plain dict.
+
+When image hosting is configured, results also carry `share_urls`, `hosting`, and
+`markdown` (ready-to-repeat `![image](...)` lines for Chatbox/phone UIs).
 
 `ark_scene_profile` returns `{"ok": true, "profile": "...", "images": N}` on success.
 
