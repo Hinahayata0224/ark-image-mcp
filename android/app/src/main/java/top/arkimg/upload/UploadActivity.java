@@ -20,6 +20,9 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -163,19 +166,14 @@ public class UploadActivity extends Activity {
                 || "image/png".equals(mime) || "image/webp".equals(mime)
                 || "image/gif".equals(mime) || "image/bmp".equals(mime);
 
-        URL url = new URL(server + "/upload?token="
-                + URLEncoder.encode(token, StandardCharsets.UTF_8.name()));
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod("POST");
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(300000);
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Content-Type", supported ? mime : "image/jpeg");
-        connection.setChunkedStreamingMode(64 * 1024);
-
-        try (OutputStream out = connection.getOutputStream()) {
+        // Prepare the body first so the request has a Content-Length. Chunked
+        // uploads are much slower through the Cloudflare tunnel and risk the
+        // ~100 s proxy timeout on multi-megabyte photos.
+        File temp = File.createTempFile("ark_upload_", ".img", getCacheDir());
+        try {
             if (supported) {
-                try (InputStream in = openStream(uri)) {
+                try (InputStream in = openStream(uri);
+                     OutputStream out = new FileOutputStream(temp)) {
                     copy(in, out);
                 }
             } else {
@@ -186,36 +184,65 @@ public class UploadActivity extends Activity {
                 if (bitmap == null) {
                     throw new IOException("无法读取这种图片格式，请换成 JPG/PNG 再试");
                 }
-                try {
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out);
+                mime = "image/jpeg";
+                try (OutputStream out = new FileOutputStream(temp)) {
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                        throw new IOException("图片压缩失败");
+                    }
                 } finally {
                     bitmap.recycle();
                 }
             }
-        }
 
-        int code = connection.getResponseCode();
-        InputStream response = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
-        String body = response == null ? "" : readAll(response);
-        connection.disconnect();
-
-        if (code != HttpURLConnection.HTTP_OK) {
-            String detail = body;
-            try {
-                detail = new JSONObject(body).optString("error", body);
-            } catch (Exception ignored) {
-                // Keep the raw response text.
+            long length = temp.length();
+            if (length <= 0) {
+                throw new IOException("图片内容为空");
             }
-            throw new IOException("服务器返回 HTTP " + code + (detail.isEmpty() ? "" : "：" + detail));
-        }
-        boolean ok = false;
-        try {
-            ok = new JSONObject(body).optBoolean("ok", false);
-        } catch (Exception ignored) {
-            // Treated as an unrecognised response below.
-        }
-        if (!ok) {
-            throw new IOException("服务器没有确认上传成功");
+            if (length > 25L * 1024 * 1024) {
+                throw new IOException("图片超过 25 MB，请先压缩后再上传");
+            }
+
+            URL url = new URL(server + "/upload?token="
+                    + URLEncoder.encode(token, StandardCharsets.UTF_8.name()));
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection.setRequestMethod("POST");
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(300000);
+            connection.setDoOutput(true);
+            connection.setRequestProperty("Content-Type", mime);
+            connection.setFixedLengthStreamingMode(length);
+
+            try (OutputStream out = connection.getOutputStream();
+                 InputStream in = new FileInputStream(temp)) {
+                copy(in, out);
+            }
+
+            int code = connection.getResponseCode();
+            InputStream response = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            String body = response == null ? "" : readAll(response);
+            connection.disconnect();
+
+            if (code != HttpURLConnection.HTTP_OK) {
+                String detail = body;
+                try {
+                    detail = new JSONObject(body).optString("error", body);
+                } catch (Exception ignored) {
+                    // Keep the raw response text.
+                }
+                throw new IOException("服务器返回 HTTP " + code + (detail.isEmpty() ? "" : "：" + detail));
+            }
+            boolean ok = false;
+            try {
+                ok = new JSONObject(body).optBoolean("ok", false);
+            } catch (Exception ignored) {
+                // Treated as an unrecognised response below.
+            }
+            if (!ok) {
+                throw new IOException("服务器没有确认上传成功");
+            }
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
         }
     }
 

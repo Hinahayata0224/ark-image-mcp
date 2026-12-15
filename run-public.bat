@@ -30,7 +30,7 @@ start "ark-image-mcp server" "%~dp0.venv\Scripts\python.exe" "%~dp0server.py"
 rem 4) Give it a moment, then run the tunnel in this window
 timeout /t 3 /nobreak >nul
 echo Starting Cloudflare tunnel "%TUNNEL_NAME%" ...
-"%CLOUDFLARED_BIN%" tunnel --config "%TUNNEL_CONFIG%" run "%TUNNEL_NAME%"
+"%CLOUDFLARED_BIN%" tunnel --protocol http2 --config "%TUNNEL_CONFIG%" run "%TUNNEL_NAME%"
 
 rem When the tunnel exits, also stop the server window.
 taskkill /FI "WINDOWTITLE eq ark-image-mcp server*" /F >nul 2>&1

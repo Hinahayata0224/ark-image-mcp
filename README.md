@@ -391,6 +391,11 @@ cloudflared tunnel run ark-image
 machine-specific paths (`CLOUDFLARED_BIN`, `TUNNEL_CONFIG`, `TUNNEL_NAME`) live in the
 gitignored `.env.http`. The tunnel is an outbound connection from your machine.
 
+Both `run-public.bat` and the provided desktop launcher start cloudflared with
+`--protocol http2`. The default QUIC transport stalled multi-megabyte uploads on some
+networks and hit Cloudflare's ~100 s request timeout (the phone app then reports
+"Software caused connection abort"); http2 completed the same 8 MB test upload reliably.
+
 ## Security notes
 
 - Use HTTPS in front of HTTP mode. A query token (`?token=`) is supported for Chatbox but is
