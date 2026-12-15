@@ -1,7 +1,7 @@
 """Tests for the optional image-hosting backends (offline; no network calls)."""
 import os
 
-import uploader
+from ark_image_mcp import hosting
 
 
 _PROVIDER_ENV = [
@@ -25,17 +25,17 @@ def _clear(monkeypatch):
 
 def test_disabled_by_default(monkeypatch):
     _clear(monkeypatch)
-    info = uploader.describe_config()
+    info = hosting.describe_config()
     assert info["enabled"] is False
     assert info["provider"] is None
     # Disabled must be a silent no-op so generation is never affected.
-    assert uploader.upload_paths(["/nonexistent/ark_img_x.jpg"]) == ([], [])
+    assert hosting.upload_paths(["/nonexistent/ark_img_x.jpg"]) == ([], [])
 
 
 def test_unknown_provider_is_reported(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("ARK_UPLOAD_PROVIDER", "bogus")
-    info = uploader.describe_config()
+    info = hosting.describe_config()
     assert info["enabled"] is True
     assert info["ok"] is False
     assert "unknown provider" in info["detail"]
@@ -44,7 +44,7 @@ def test_unknown_provider_is_reported(monkeypatch):
 def test_aliyun_reports_missing_env(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("ARK_UPLOAD_PROVIDER", "aliyun")
-    info = uploader.describe_config()
+    info = hosting.describe_config()
     assert info["ok"] is False
     for key in ("ARK_OSS_ACCESS_KEY_ID", "ARK_OSS_BUCKET", "ARK_OSS_ENDPOINT"):
         assert key in info["detail"]
@@ -57,13 +57,12 @@ def test_aliyun_configured(monkeypatch):
     monkeypatch.setenv("ARK_OSS_ACCESS_KEY_SECRET", "secret")
     monkeypatch.setenv("ARK_OSS_BUCKET", "bucket")
     monkeypatch.setenv("ARK_OSS_ENDPOINT", "https://oss-cn-shenzhen.aliyuncs.com")
-    info = uploader.describe_config()
+    info = hosting.describe_config()
     assert info["ok"] is True
     assert info["detail"] == "configured"
 
 
 def test_upload_failure_is_non_fatal(monkeypatch, tmp_path):
-    """A provider error must land in notes, never propagate to the caller."""
     _clear(monkeypatch)
     monkeypatch.setenv("ARK_UPLOAD_PROVIDER", "smms")
     monkeypatch.setenv("ARK_SMMS_TOKEN", "token")
@@ -73,8 +72,8 @@ def test_upload_failure_is_non_fatal(monkeypatch, tmp_path):
     def boom(path):
         raise RuntimeError("network unreachable")
 
-    monkeypatch.setitem(uploader._UPLOADERS, "smms", boom)
-    urls, notes = uploader.upload_paths([str(image)])
+    monkeypatch.setitem(hosting._UPLOADERS, "smms", boom)
+    urls, notes = hosting.upload_paths([str(image)])
     assert urls == []
     assert any("network unreachable" in n for n in notes)
 
@@ -83,8 +82,8 @@ def test_upload_skips_missing_files(monkeypatch, tmp_path):
     _clear(monkeypatch)
     monkeypatch.setenv("ARK_UPLOAD_PROVIDER", "smms")
     monkeypatch.setenv("ARK_SMMS_TOKEN", "token")
-    monkeypatch.setitem(uploader._UPLOADERS, "smms", lambda p: "https://x/" + p)
-    urls, notes = uploader.upload_paths([str(tmp_path / "missing.jpg")])
+    monkeypatch.setitem(hosting._UPLOADERS, "smms", lambda p: "https://x/" + p)
+    urls, notes = hosting.upload_paths([str(tmp_path / "missing.jpg")])
     assert urls == []
     assert notes == []
 
@@ -97,14 +96,14 @@ def test_upload_collects_urls(monkeypatch, tmp_path):
     second = tmp_path / "b.jpg"
     first.write_bytes(b"x")
     second.write_bytes(b"y")
-    monkeypatch.setitem(uploader._UPLOADERS, "smms", lambda p: f"https://x/{os.path.basename(p)}")
-    urls, notes = uploader.upload_paths([str(first), str(second)])
+    monkeypatch.setitem(hosting._UPLOADERS, "smms",
+                        lambda p: f"https://x/{os.path.basename(p)}")
+    urls, notes = hosting.upload_paths([str(first), str(second)])
     assert urls == ["https://x/a.jpg", "https://x/b.jpg"]
     assert notes == []
 
 
-def test_upload_captures_url_even_if_provider_succeeds(monkeypatch, tmp_path):
-    """One bad file must not stop the remaining files from uploading."""
+def test_upload_captures_url_even_if_one_file_fails(monkeypatch, tmp_path):
     _clear(monkeypatch)
     monkeypatch.setenv("ARK_UPLOAD_PROVIDER", "smms")
     monkeypatch.setenv("ARK_SMMS_TOKEN", "token")
@@ -118,7 +117,7 @@ def test_upload_captures_url_even_if_provider_succeeds(monkeypatch, tmp_path):
             raise RuntimeError("rejected")
         return "https://x/good.jpg"
 
-    monkeypatch.setitem(uploader._UPLOADERS, "smms", selective)
-    urls, notes = uploader.upload_paths([str(good), str(bad)])
+    monkeypatch.setitem(hosting._UPLOADERS, "smms", selective)
+    urls, notes = hosting.upload_paths([str(good), str(bad)])
     assert urls == ["https://x/good.jpg"]
     assert any("rejected" in n for n in notes)

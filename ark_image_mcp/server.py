@@ -1,0 +1,662 @@
+"""FastMCP 4 server for Volcano Ark Seedream image generation and vision.
+
+Generation and editing call Seedream directly with all reference images. A
+vision model is used only by the explicit ``inspect_image`` tool. The HTTP
+transport keeps the phone/Chatbox flow: browser upload page, bearer token via
+header or query, auto-deferred jobs and Markdown-ready hosted image links.
+"""
+
+import base64
+import json
+import os
+import tempfile
+from typing import Optional
+
+from fastmcp import FastMCP
+from fastmcp.tools import ToolResult
+from mcp.types import ImageContent, TextContent, ToolAnnotations
+
+from . import __version__, ark_api, config, hosting, jobs, media, upload_web, uploads
+from .config import logger
+
+# ---------------------------------------------------------------------------
+# Tool output schemas (advertised as outputSchema; structuredContent matches)
+# ---------------------------------------------------------------------------
+_JOB_FIELDS = {
+    "job_id": {"type": "string"},
+    "status": {"type": "string"},
+    "tool": {"type": "string"},
+    "hint": {"type": "string"},
+    "elapsed": {"type": "number"},
+    "error_type": {"type": "string"},
+    "error": {"type": "string"},
+}
+
+GENERATE_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "files": {"type": "array", "items": {"type": "string"}},
+        "prompt": {"type": "string"},
+        "model": {"type": "string"},
+        "created": {"type": "integer"},
+        "usage": {"type": "object"},
+        "notes": {"type": "array", "items": {"type": "string"}},
+        "urls": {"type": "array", "items": {"type": "string"}},
+        "errors": {"type": "array", "items": {"type": "string"}},
+        "share_urls": {"type": "array", "items": {"type": "string"}},
+        "markdown": {"type": "array", "items": {"type": "string"}},
+        "hosting": {"type": "object"},
+        **_JOB_FIELDS,
+    },
+    "required": ["ok"],
+}
+
+INSPECT_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "answer": {"type": "string"},
+        "model": {"type": "string"},
+        **_JOB_FIELDS,
+    },
+    "required": ["ok"],
+}
+
+JOB_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "job_id": {"type": "string"},
+        "status": {"type": "string"},
+        "tool": {"type": "string"},
+        "result": {"type": "object"},
+        "error": {"type": "string"},
+        "elapsed": {"type": "number"},
+        "hint": {"type": "string"},
+        "error_type": {"type": "string"},
+    },
+    "required": ["ok"],
+}
+
+SHOW_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "markdown": {"type": "string"},
+        "url": {"type": "string"},
+        "source": {"type": "string"},
+        "bytes": {"type": "integer"},
+        "note": {"type": "string"},
+        "mime": {"type": "string"},
+        "inline": {"type": "boolean"},
+        "error_type": {"type": "string"},
+        "error": {"type": "string"},
+    },
+    "required": ["ok"],
+}
+
+UPLOAD_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "path": {"type": "string"},
+        "bytes": {"type": "integer"},
+        "filename": {"type": "string"},
+        "pending": {"type": "boolean"},
+        "upload_id": {"type": "string"},
+        "received": {"type": "integer"},
+        "total": {"type": "integer"},
+        "next_index": {"type": "integer"},
+        "hint": {"type": "string"},
+        "error_type": {"type": "string"},
+        "error": {"type": "string"},
+    },
+    "required": ["ok"],
+}
+
+RECENT_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "files": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "filename": {"type": "string"},
+                    "bytes": {"type": "integer"},
+                    "uploaded_at": {"type": "integer"},
+                },
+            },
+        },
+        "count": {"type": "integer"},
+        "hint": {"type": "string"},
+        "error_type": {"type": "string"},
+        "error": {"type": "string"},
+    },
+    "required": ["ok"],
+}
+
+
+# ---------------------------------------------------------------------------
+# Instructions
+# ---------------------------------------------------------------------------
+def _build_instructions() -> str:
+    return (
+        "Volcano Ark Seedream image tools.\n"
+        "TOOLS\n"
+        "- generate_image(prompt, images?, size, model?, region?, watermark?, output_dir?): "
+        "text-to-image, instruction-based edit, multi-image fusion, revision and portrait generation. "
+        "`images` is an ordered list of local paths, public http(s) URLs or data URIs (up to "
+        "ARK_MAX_REF_IMAGES). Refer to them as 图1, 图2... in the prompt. For an edit, put the image to edit "
+        "first and be explicit about what changes and what must stay. For a revision, pass the previous "
+        "result as image 1 and the original as image 2, and give only the issues to fix. For a portrait, "
+        "pass the identity template as image 1 and the style reference as image 2, and state which parts "
+        "come from each. region='[x1,y1,x2,y2]' (0-1000) restricts an edit to that box via Seedream's "
+        "<bbox> prompt tag.\n"
+        "- inspect_image(images, question, max_tokens?): ask a vision model about 1-5 images "
+        "(describe, locate, compare/verify, scene or identity profile).\n"
+        "SLOW CALLS OVER HTTP: generate_image and inspect_image return {ok:true, job_id, status:'running'} "
+        "immediately; poll ark_job_status(job_id, wait_seconds=8) until status is 'ok' or 'error', then "
+        "read `result`. This is normal, not a failure. Over stdio they return the real result directly.\n"
+        "FILES THAT ONLY EXIST ON THE CLIENT (phone/Chatbox): open <UPLOAD_PAGE> in a browser, pick the "
+        "photo, then call ark_recent_uploads() and pass files[0].path inside the images list. Alternatives: "
+        "a public http(s) URL, or ark_upload_image(data=<base64>) (use upload_id/index/total chunks when "
+        "large). Never guess a server path.\n"
+        "RESULTS: {ok:true, files, prompt, ...} or {ok:false, error_type, error}. When image hosting is "
+        "configured, results also include share_urls and markdown lines.\n"
+        "SHOWING IMAGES: if a result contains markdown, repeat those lines verbatim. Desktop/stdio hosts "
+        "that render MCP images already get the image inline. For Markdown-only clients call "
+        "ark_show_image(image=<path>, mode='markdown') and repeat its markdown. NEVER use mode='block' with "
+        "Chatbox: it prints raw base64. Use output_dir when the server shares your filesystem and you want "
+        "files in a specific directory. Keep prompts concise (roughly <=300 Chinese characters / 600 English "
+        "words)."
+    ).replace("<UPLOAD_PAGE>", config.upload_page_url())
+
+
+mcp = FastMCP(
+    "ark-image-gen",
+    version=__version__,
+    website_url="https://github.com/Hinahayata0224/ark-image-mcp",
+    instructions=_build_instructions(),
+)
+upload_web.register_routes(mcp)
+
+
+# ---------------------------------------------------------------------------
+# Result helpers
+# ---------------------------------------------------------------------------
+def _error_payload(error_type: str, message: str) -> dict:
+    return {"ok": False, "error_type": error_type, "error": message}
+
+
+def _project(data: dict, schema: dict) -> dict:
+    """Keep only fields the advertised output schema knows, dropping None values."""
+    props = schema.get("properties", {})
+    out = {k: v for k, v in (data or {}).items() if k in props and v is not None}
+    out.setdefault("ok", bool((data or {}).get("ok", True)))
+    return out
+
+
+def _json_text(data: dict) -> TextContent:
+    return TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
+
+
+def _simple_result(data: dict, schema: Optional[dict] = None) -> ToolResult:
+    if schema is not None:
+        data = _project(data, schema)
+    return ToolResult(content=[_json_text(data)], structured_content=data)
+
+
+def _job_handle_result(handle: dict, schema: dict) -> ToolResult:
+    return _simple_result(handle, schema)
+
+
+def _generation_result(data: dict) -> ToolResult:
+    data = _project(data, GENERATE_OUTPUT_SCHEMA)
+    blocks = []
+    if data.get("ok") and config.ARK_INLINE_IMAGES:
+        blocks = media.inline_image_blocks(data.get("files") or [])
+    return ToolResult(
+        content=[_json_text(data), *blocks],
+        structured_content=data,
+    )
+
+
+def _inspect_result(data: dict) -> ToolResult:
+    data = _project(data, INSPECT_OUTPUT_SCHEMA)
+    if data.get("ok") and data.get("answer") is not None:
+        content = [TextContent(type="text", text=str(data["answer"]))]
+    else:
+        content = [_json_text(data)]
+    return ToolResult(content=content, structured_content=data)
+
+
+# ---------------------------------------------------------------------------
+# Core logic (plain functions, usable by jobs and tests)
+# ---------------------------------------------------------------------------
+def _normalize_images(value) -> list:
+    """Accept a list of sources, or the legacy comma-separated string form."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        if s.startswith(("data:", "b64:")):
+            return [s]
+        return [part.strip() for part in s.split(",") if part.strip()]
+    return [str(v).strip() for v in value if v is not None and str(v).strip()]
+
+
+def _pick_model(model: Optional[str], coordinate: bool = False) -> str:
+    if model and model.strip():
+        return model.strip()
+    return config.ARK_COORD_MODEL if coordinate else config.ARK_MODEL
+
+
+def _resolve_output_dir(output_dir: Optional[str]) -> str:
+    raw = (output_dir or config.ARK_OUTPUT_DIR or "").strip()
+    target = os.path.abspath(os.path.expanduser(raw)) if raw else os.getcwd()
+    os.makedirs(target, exist_ok=True)
+    return target
+
+
+def generate_image_core(prompt: str, images=None, size: str = "2K",
+                        model: Optional[str] = None, region: Optional[str] = None,
+                        watermark: bool = False,
+                        output_dir: Optional[str] = None) -> dict:
+    """Generate or edit an image directly with Seedream."""
+    if not config.ARK_API_KEY:
+        return _error_payload("config", "ARK_API_KEY environment variable is not set.")
+    if not prompt or not prompt.strip():
+        return _error_payload("invalid_argument", "prompt must not be empty.")
+    if not media.is_valid_size(size):
+        return _error_payload(
+            "invalid_argument",
+            f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
+            f"or WIDTHxHEIGHT with each side 512-4096.")
+
+    image_list = _normalize_images(images)
+    try:
+        output_path = _resolve_output_dir(output_dir)
+    except OSError as e:
+        return _error_payload("invalid_argument", f"cannot create output_dir: {e}")
+
+    notes = []
+    try:
+        refs = media.prepare_reference_images(image_list, notes)
+    except Exception as e:  # noqa: BLE001 - surface a readable load error
+        return _error_payload("load", str(e))
+
+    bbox = None
+    final_prompt = prompt.strip()
+    if region and region.strip():
+        if not refs:
+            return _error_payload("invalid_argument",
+                                  "region requires at least one reference image.")
+        bbox = media.parse_region_bbox(region)
+        if bbox is None:
+            return _error_payload(
+                "invalid_argument",
+                f"invalid region '{region}'. Expected [x1,y1,x2,y2] (0-1000).")
+        x1, y1, x2, y2 = bbox
+        final_prompt = (
+            "图1 是要编辑的参考图。\n"
+            f"只修改图1中 <bbox>{x1} {y1} {x2} {y2}</bbox> 框选的区域：{prompt.strip()}\n"
+            "该区域之外的画面内容、人物、服装、背景、光线与构图保持与图1完全一致。"
+        )
+        notes.append(f"Region -> <bbox>{' '.join(str(v) for v in bbox)}</bbox>")
+
+    selected_model = _pick_model(model, coordinate=bbox is not None)
+    payload = {
+        "model": selected_model,
+        "prompt": final_prompt,
+        "response_format": "url",
+        "size": size,
+        "watermark": watermark,
+    }
+    if refs:
+        payload["image"] = refs[0] if len(refs) == 1 else refs
+
+    logger.info("Generating image: size=%s refs=%d bbox=%s model=%s",
+                size, len(refs), bool(bbox), selected_model)
+    return ark_api.generate_images(
+        payload, output_path, notes, {"prompt": final_prompt})
+
+
+def inspect_image_core(images=None, question: str = "", max_tokens: int = 1600) -> dict:
+    """Ask the vision model a question about 1..N images."""
+    if not config.ARK_API_KEY:
+        return _error_payload("config", "ARK_API_KEY environment variable is not set.")
+    sources = _normalize_images(images)
+    if not sources:
+        return _error_payload("invalid_argument", "images must contain at least one image.")
+    if len(sources) > max(1, int(config.ARK_MAX_VISION_IMAGES)):
+        return _error_payload(
+            "invalid_argument",
+            f"at most {config.ARK_MAX_VISION_IMAGES} images can be inspected in one call "
+            f"(got {len(sources)}); split the question or use fewer images.")
+    if not question or not question.strip():
+        return _error_payload("invalid_argument", "question must not be empty.")
+    try:
+        max_tokens = max(200, min(int(max_tokens or 1600), 4096))
+    except (TypeError, ValueError):
+        max_tokens = 1600
+    try:
+        uris = media.load_vision_uris(sources)
+    except Exception as e:  # noqa: BLE001
+        return _error_payload("load", str(e))
+    try:
+        answer = ark_api.chat_with_images(question.strip(), uris, max_tokens=max_tokens)
+    except Exception as e:  # noqa: BLE001
+        return _error_payload("api", f"vision request failed: {e}")
+    return {"ok": True, "answer": (answer or "").strip(), "model": config.ARK_VISION_MODEL}
+
+
+# ---------------------------------------------------------------------------
+# MCP tools
+# ---------------------------------------------------------------------------
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Generate or edit an image",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    output_schema=GENERATE_OUTPUT_SCHEMA,
+)
+def generate_image(
+    prompt: str,
+    images: Optional[list[str] | str] = None,
+    size: str = "2K",
+    model: Optional[str] = None,
+    region: Optional[str] = None,
+    watermark: bool = False,
+    output_dir: Optional[str] = None,
+) -> ToolResult:
+    """Generate or edit images with Doubao-Seedream on Volcano Ark.
+
+    This sends your instruction and all reference images straight to Seedream;
+    no intermediate vision-model prompt rewrite happens. Over HTTP the call
+    returns a job handle immediately — poll ark_job_status(job_id) until done;
+    over stdio it returns the result (and the image content) directly.
+
+    Args:
+        prompt: Natural-language description of the image or the change. Be
+            explicit about what to change and what to keep. Refer to reference
+            images as 图1, 图2... For a revision, pass the previous result and
+            the original as images, and list only the issues to fix.
+        images: Ordered reference images: local paths, public http(s) URLs or
+            data URIs. The first image is the main image to edit. Up to
+            ARK_MAX_REF_IMAGES (10 by default for Seedream 5.5 / 5.0).
+        size: Square presets "1K"/"1.5K"/"2K"/"4K" or explicit "WIDTHxHEIGHT"
+            (each side 512-4096; area >= 921600 px).
+        model: Optional Seedream model override (default ARK_MODEL: Seedream
+            5.5; use "doubao-seedream-5-0-flash-260915" for faster drafts).
+        region: Optional "[x1,y1,x2,y2]" (0-1000 normalized) to restrict the
+            edit to that box. Converted into Seedream's official
+            <bbox>x1 y1 x2 y2</bbox> prompt tag and routed to ARK_COORD_MODEL
+            (Seedream 5.0 pro/flash supports coordinate editing).
+        watermark: Whether to add the "AI generated" watermark.
+        output_dir: Directory for generated files. Defaults to ARK_OUTPUT_DIR or
+            the server's working directory.
+    """
+    args = {"prompt": prompt, "images": images, "size": size, "model": model,
+            "region": region, "watermark": watermark, "output_dir": output_dir}
+    handle = jobs.maybe_defer("generate_image", generate_image_core, args)
+    if handle is not None:
+        return _job_handle_result(handle, GENERATE_OUTPUT_SCHEMA)
+    return _generation_result(generate_image_core(**args))
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Inspect images with a vision model",
+        read_only_hint=True,
+        open_world_hint=True,
+    ),
+    output_schema=INSPECT_OUTPUT_SCHEMA,
+)
+def inspect_image(
+    images: list[str] | str,
+    question: str,
+    max_tokens: int = 1600,
+) -> ToolResult:
+    """Ask a vision model a question about one or more images.
+
+    Use it to describe what an image shows, locate an object (ask for a JSON
+    bbox in 0-1000 normalized coordinates), compare an edit against the original
+    and the intent, or build a scene/identity profile. Over HTTP the call
+    returns a job handle immediately — poll ark_job_status until done.
+
+    Args:
+        images: 1-5 images (local paths, URLs or data URIs).
+        question: The question or instruction for the vision model. For strict
+            JSON output, say so explicitly in the question.
+        max_tokens: Maximum answer length (default 1600, clamped 200-4096).
+    """
+    args = {"images": images, "question": question, "max_tokens": max_tokens}
+    handle = jobs.maybe_defer("inspect_image", inspect_image_core, args)
+    if handle is not None:
+        return _job_handle_result(handle, INSPECT_OUTPUT_SCHEMA)
+    return _inspect_result(inspect_image_core(**args))
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Check a background job",
+        read_only_hint=True,
+        open_world_hint=False,
+    ),
+    output_schema=JOB_OUTPUT_SCHEMA,
+)
+def ark_job_status(job_id: str, wait_seconds: int = 0) -> ToolResult:
+    """Check a background job started by an HTTP tool call.
+
+    Over HTTP, slow calls return {"ok": true, "job_id": ..., "status":
+    "running"} in milliseconds. Call this with wait_seconds=8, repeatedly while
+    status is "running". When status is "ok" the `result` field is the tool's
+    normal output; when "error", read `error`/`result`.
+    """
+    data = _project(jobs.job_status(job_id, wait_seconds), JOB_OUTPUT_SCHEMA)
+    return _simple_result(data)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Show an image in chat",
+        read_only_hint=True,
+        open_world_hint=True,
+    ),
+    output_schema=SHOW_OUTPUT_SCHEMA,
+)
+def ark_show_image(image: str, max_dim: int = 1024, mode: str = "markdown") -> ToolResult:
+    """Make an image visible in the chat.
+
+    `mode="markdown"` (default) uploads a chat-sized copy through the configured
+    image host and returns a Markdown line plus the public URL. Repeat that line
+    verbatim in your reply; this is the Chatbox/phone path. `mode="block"`
+    returns a native MCP image block — only for clients known to render MCP
+    images (never Chatbox).
+
+    Args:
+        image: Local path on the server, or an http(s) URL.
+        max_dim: Longest side in pixels for the uploaded copy.
+        mode: "markdown" (default) or "block".
+    """
+    try:
+        max_dim = max(256, min(int(max_dim or 1024), 2048))
+    except (TypeError, ValueError):
+        max_dim = 1024
+    mode = (mode or "markdown").strip().lower()
+    if mode not in ("markdown", "block"):
+        return _simple_result(_error_payload("invalid_argument",
+                                             "mode must be 'markdown' or 'block'"))
+
+    if mode == "markdown":
+        if image.startswith(("http://", "https://")):
+            data = {
+                "ok": True,
+                "markdown": f"![image]({image})",
+                "url": image,
+                "source": image[:200],
+                "note": "Repeat the markdown field verbatim in your reply.",
+            }
+            return _simple_result(data)
+        try:
+            data_bytes, label = media.load_input_image(image)
+        except Exception as e:  # noqa: BLE001
+            return _simple_result(_error_payload("load", f"failed to load image: {e}"))
+
+        host = hosting.describe_config()
+        if not host["enabled"]:
+            return _simple_result(_error_payload(
+                "config",
+                "no image host configured, so no public URL is available to embed. "
+                "Set ARK_UPLOAD_PROVIDER (e.g. aliyun) or pass an http(s) URL. "
+                f"The local file is still at: {label[:200]}"))
+
+        try:
+            payload = media.to_display_jpeg(data_bytes, max_dim=max_dim)
+        except Exception as e:  # noqa: BLE001
+            return _simple_result(_error_payload("load", f"failed to re-encode image: {e}"))
+
+        tmpdir = tempfile.mkdtemp(prefix="ark_show_")
+        tmp_path = os.path.join(tmpdir, "show.jpg")
+        try:
+            with open(tmp_path, "wb") as fh:
+                fh.write(payload)
+            notes = []
+            urls, notes = hosting.upload_paths([tmp_path], notes)
+        finally:
+            try:
+                os.remove(tmp_path)
+                os.rmdir(tmpdir)
+            except OSError:
+                pass
+
+        if not urls:
+            return _simple_result(_error_payload(
+                "api", "upload failed: " + ("; ".join(notes) if notes else "no URL returned")))
+        data = {
+            "ok": True,
+            "markdown": f"![image]({urls[0]})",
+            "url": urls[0],
+            "source": label[:200],
+            "bytes": len(payload),
+            "note": "Repeat the markdown field verbatim in your reply so the client renders the picture.",
+        }
+        return _simple_result(data)
+
+    # mode == "block"
+    try:
+        data_bytes, label = media.load_input_image(image)
+        payload = media.to_display_jpeg(data_bytes, max_dim=max_dim)
+    except Exception as e:  # noqa: BLE001
+        return _simple_result(_error_payload("load", f"failed to prepare image: {e}"))
+    summary = {
+        "ok": True,
+        "source": label[:200],
+        "mime": "image/jpeg",
+        "bytes": len(payload),
+        "inline": True,
+        "note": "Image returned as an inline image block; clients without image rendering "
+                "will only show this summary.",
+    }
+    return ToolResult(
+        content=[_json_text(summary),
+                 ImageContent(type="image", data=base64.b64encode(payload).decode(),
+                              mime_type="image/jpeg")],
+        structured_content=summary,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Upload an image from the client",
+        read_only_hint=False,
+        destructive_hint=False,
+        open_world_hint=False,
+    ),
+    output_schema=UPLOAD_OUTPUT_SCHEMA,
+)
+def ark_upload_image(data: str, filename: str = "", upload_id: str = "",
+                     index: int = 0, total: int = 1) -> dict:
+    """Store an image that exists only on the client so other tools can use it.
+
+    Use this when a phone/remote client cannot reach this server's /upload page.
+    For large images, send the same base64 string in slices with the same
+    upload_id, increasing index and total=N; split at a multiple of 4 characters.
+    Each intermediate reply returns {"ok": true, "pending": true, "received": n};
+    the final reply returns {"ok": true, "path": ...}. Pass that path inside the
+    `images` list of generate_image. A pre-uploaded file is also available via
+    ark_recent_uploads after using the browser page.
+    """
+    return uploads.handle_mcp_upload(data, filename, upload_id, index, total)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="List recent uploads",
+        read_only_hint=True,
+        open_world_hint=False,
+    ),
+    output_schema=RECENT_OUTPUT_SCHEMA,
+)
+def ark_recent_uploads(limit: int = 5) -> dict:
+    """List recent images uploaded to this server, newest first.
+
+    Use after the user uploads a photo through the browser page. Take
+    files[0].path and pass it inside the `images` list of generate_image.
+    """
+    files = uploads.recent_uploads(limit)
+    return {"ok": True, "files": files, "count": len(files),
+            "hint": "Use files[0].path inside the images list." if files
+            else "No uploads yet. Open the /upload page in a browser to add one."}
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def main() -> None:
+    transport = config.ARK_TRANSPORT
+    if transport == "stdio":
+        mcp.run(transport="stdio", show_banner=False)
+        return
+
+    if transport not in ("http", "streamable-http", "sse"):
+        raise SystemExit(
+            f"unsupported ARK_TRANSPORT '{transport}' (expected stdio|http|sse)")
+    if not config.ARK_MCP_TOKEN:
+        raise SystemExit(
+            "ARK_MCP_TOKEN is required when serving over HTTP: an unauthenticated "
+            "endpoint would let anyone spend your Ark credits.")
+
+    import uvicorn
+
+    from .http_auth import BearerAuthMiddleware
+
+    http_transport = "sse" if transport == "sse" else "http"
+    path = "/sse" if http_transport == "sse" else config.ARK_HTTP_PATH
+    app_kwargs = {
+        "path": path,
+        "transport": http_transport,
+        "host_origin_protection": config.ARK_ORIGIN_PROTECTION,
+    }
+    if http_transport == "http":
+        app_kwargs["stateless_http"] = True
+    app = mcp.http_app(**app_kwargs)
+    logger.info("Serving MCP over %s at http://%s:%s%s (bearer auth required)",
+                transport, config.ARK_HOST, config.ARK_PORT, path)
+    if http_transport != "sse":
+        logger.info("Upload page: GET http://%s:%s/upload", config.ARK_HOST, config.ARK_PORT)
+    uvicorn.run(BearerAuthMiddleware(app, config.ARK_MCP_TOKEN, config.ARK_UPLOAD_TOKEN),
+                host=config.ARK_HOST, port=config.ARK_PORT, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

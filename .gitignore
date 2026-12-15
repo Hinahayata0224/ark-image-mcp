@@ -33,3 +33,8 @@ Thumbs.db
 
 # Screen captures
 ark_screen_*.png
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
