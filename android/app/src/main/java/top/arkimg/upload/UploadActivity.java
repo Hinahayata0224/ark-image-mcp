@@ -1,7 +1,10 @@
 package top.arkimg.upload;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -17,6 +20,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
@@ -38,12 +42,15 @@ import java.util.concurrent.Executors;
 /** Handles images shared from other apps and uploads them to the configured server. */
 public class UploadActivity extends Activity {
     static final String EXTRA_URIS = "upload_uris";
+    private static final int MAX_ATTEMPTS = 3;
+    private static final long MAX_BYTES = 25L * 1024 * 1024;
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView title;
     private TextView message;
     private Button settingsButton;
+    private Button copyButton;
     private Button doneButton;
     private String server;
     private String token;
@@ -100,6 +107,16 @@ public class UploadActivity extends Activity {
         });
         root.addView(settingsButton);
 
+        copyButton = Ui.button(this, "复制错误信息");
+        copyButton.setVisibility(View.GONE);
+        copyButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                copyDiagnostics();
+            }
+        });
+        root.addView(copyButton);
+
         doneButton = Ui.button(this, "完成");
         doneButton.setVisibility(View.GONE);
         doneButton.setOnClickListener(new View.OnClickListener() {
@@ -115,7 +132,7 @@ public class UploadActivity extends Activity {
     private void startUpload(List<Uri> uris) {
         final List<Uri> copy = new ArrayList<>(uris);
         title.setText("正在上传");
-        message.setText("正在上传 0/" + copy.size() + "…");
+        message.setText("准备上传 " + copy.size() + " 张图片…");
         io.execute(new Runnable() {
             @Override
             public void run() {
@@ -123,18 +140,51 @@ public class UploadActivity extends Activity {
                 final List<String> errors = new ArrayList<>();
                 for (int i = 0; i < copy.size(); i++) {
                     final int number = i + 1;
+                    final int total = copy.size();
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            message.setText("正在上传 " + number + "/" + copy.size() + "…");
+                            title.setText("正在上传");
+                            message.setText("正在上传 " + number + "/" + total + "…");
                         }
                     });
-                    try {
-                        uploadOne(copy.get(i));
-                        success++;
-                    } catch (Exception e) {
-                        String reason = e.getMessage();
-                        errors.add(reason == null || reason.isEmpty() ? e.toString() : reason);
+
+                    Exception lastFailure = null;
+                    int attemptsUsed = 0;
+                    for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                        attemptsUsed = attempt;
+                        try {
+                            uploadOne(copy.get(i));
+                            success++;
+                            lastFailure = null;
+                            break;
+                        } catch (Exception e) {
+                            lastFailure = e;
+                            if (!isRetryable(e) || attempt == MAX_ATTEMPTS) {
+                                break;
+                            }
+                            final int attemptNo = attempt;
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    message.setText("第 " + number + "/" + total + " 张失败，正在重试（"
+                                            + attemptNo + "/" + (MAX_ATTEMPTS - 1) + "）…");
+                                }
+                            });
+                            try {
+                                Thread.sleep(1200L * attempt);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                    }
+                    if (lastFailure != null) {
+                        String reason = describe(lastFailure);
+                        if (attemptsUsed > 1) {
+                            reason += "（重试 " + (attemptsUsed - 1) + " 次）";
+                        }
+                        errors.add(reason);
                     }
                 }
                 final int ok = success;
@@ -144,6 +194,7 @@ public class UploadActivity extends Activity {
                         if (ok == copy.size()) {
                             title.setText("上传成功");
                             message.setText("已上传 " + ok + " 张。可以在对话里直接使用最新上传的图片。");
+                            copyButton.setVisibility(View.GONE);
                         } else {
                             title.setText("上传未完成");
                             StringBuilder sb = new StringBuilder("成功 " + ok + " / " + copy.size());
@@ -151,6 +202,7 @@ public class UploadActivity extends Activity {
                                 sb.append("\n").append(error);
                             }
                             message.setText(sb.toString());
+                            copyButton.setVisibility(View.VISIBLE);
                         }
                         doneButton.setVisibility(View.VISIBLE);
                     }
@@ -159,18 +211,83 @@ public class UploadActivity extends Activity {
         });
     }
 
-    private void uploadOne(Uri uri) throws Exception {
-        ContentResolver resolver = getContentResolver();
-        String mime = resolver.getType(uri);
-        boolean supported = "image/jpeg".equals(mime) || "image/jpg".equals(mime)
-                || "image/png".equals(mime) || "image/webp".equals(mime)
-                || "image/gif".equals(mime) || "image/bmp".equals(mime);
+    private static boolean isRetryable(Exception e) {
+        if (e instanceof HttpStatusError) {
+            int code = ((HttpStatusError) e).code;
+            return code == 429 || code >= 500;
+        }
+        return e instanceof IOException;
+    }
 
-        // Prepare the body first so the request has a Content-Length. Chunked
-        // uploads are much slower through the Cloudflare tunnel and risk the
-        // ~100 s proxy timeout on multi-megabyte photos.
-        File temp = File.createTempFile("ark_upload_", ".img", getCacheDir());
+    private static String describe(Exception e) {
+        String msg = e.getMessage();
+        return msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg;
+    }
+
+    private void uploadOne(Uri uri) throws Exception {
+        Prepared prepared = prepare(uri);
         try {
+            long length = prepared.file.length();
+            URL url = new URL(server + "/upload?token="
+                    + URLEncoder.encode(token, StandardCharsets.UTF_8.name()));
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection.setRequestMethod("POST");
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(300000);
+            connection.setDoOutput(true);
+            connection.setRequestProperty("Content-Type", prepared.mime);
+            connection.setFixedLengthStreamingMode(length);
+            try {
+                try (OutputStream out = connection.getOutputStream();
+                     InputStream in = new FileInputStream(prepared.file)) {
+                    copy(in, out);
+                }
+
+                int code = connection.getResponseCode();
+                InputStream response = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                String body = response == null ? "" : readAll(response);
+                if (code != HttpURLConnection.HTTP_OK) {
+                    String detail = body;
+                    try {
+                        detail = new JSONObject(body).optString("error", body);
+                    } catch (Exception ignored) {
+                        // Keep the raw response text.
+                    }
+                    throw new HttpStatusError(code,
+                            "服务器返回 HTTP " + code + (detail.isEmpty() ? "" : "：" + detail));
+                }
+                boolean ok = false;
+                try {
+                    ok = new JSONObject(body).optBoolean("ok", false);
+                } catch (Exception ignored) {
+                    // Treated as an unrecognised response below.
+                }
+                if (!ok) {
+                    throw new HttpStatusError(200, "服务器没有确认上传成功");
+                }
+            } catch (HttpStatusError e) {
+                throw e;
+            } catch (IOException e) {
+                throw new IOException("上传失败（" + e.getClass().getSimpleName() + "）：" + e.getMessage(), e);
+            } finally {
+                connection.disconnect();
+            }
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            prepared.file.delete();
+        }
+    }
+
+    private Prepared prepare(Uri uri) throws IOException {
+        File temp = null;
+        try {
+            ContentResolver resolver = getContentResolver();
+            String mime = resolver.getType(uri);
+            boolean supported = "image/jpeg".equals(mime) || "image/jpg".equals(mime)
+                    || "image/png".equals(mime) || "image/webp".equals(mime)
+                    || "image/gif".equals(mime) || "image/bmp".equals(mime);
+
+            temp = File.createTempFile("ark_upload_", ".img", getCacheDir());
             if (supported) {
                 try (InputStream in = openStream(uri);
                      OutputStream out = new FileOutputStream(temp)) {
@@ -198,51 +315,21 @@ public class UploadActivity extends Activity {
             if (length <= 0) {
                 throw new IOException("图片内容为空");
             }
-            if (length > 25L * 1024 * 1024) {
+            if (length > MAX_BYTES) {
                 throw new IOException("图片超过 25 MB，请先压缩后再上传");
             }
-
-            URL url = new URL(server + "/upload?token="
-                    + URLEncoder.encode(token, StandardCharsets.UTF_8.name()));
-            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(15000);
-            connection.setReadTimeout(300000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", mime);
-            connection.setFixedLengthStreamingMode(length);
-
-            try (OutputStream out = connection.getOutputStream();
-                 InputStream in = new FileInputStream(temp)) {
-                copy(in, out);
+            Prepared prepared = new Prepared();
+            prepared.file = temp;
+            prepared.mime = mime;
+            return prepared;
+        } catch (Exception e) {
+            if (temp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                temp.delete();
             }
-
-            int code = connection.getResponseCode();
-            InputStream response = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            String body = response == null ? "" : readAll(response);
-            connection.disconnect();
-
-            if (code != HttpURLConnection.HTTP_OK) {
-                String detail = body;
-                try {
-                    detail = new JSONObject(body).optString("error", body);
-                } catch (Exception ignored) {
-                    // Keep the raw response text.
-                }
-                throw new IOException("服务器返回 HTTP " + code + (detail.isEmpty() ? "" : "：" + detail));
-            }
-            boolean ok = false;
-            try {
-                ok = new JSONObject(body).optBoolean("ok", false);
-            } catch (Exception ignored) {
-                // Treated as an unrecognised response below.
-            }
-            if (!ok) {
-                throw new IOException("服务器没有确认上传成功");
-            }
-        } finally {
-            //noinspection ResultOfMethodCallIgnored
-            temp.delete();
+            String message = e.getMessage() == null || e.getMessage().isEmpty()
+                    ? e.getClass().getSimpleName() : e.getMessage();
+            throw new IOException("读取图片失败（" + e.getClass().getSimpleName() + "）：" + message, e);
         }
     }
 
@@ -271,6 +358,29 @@ public class UploadActivity extends Activity {
                 sb.append(new String(buffer, 0, read, StandardCharsets.UTF_8));
             }
             return sb.toString();
+        }
+    }
+
+    private void copyDiagnostics() {
+        String text = "Ark 上传 1.0.2\n" + title.getText() + "\n" + message.getText();
+        ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (manager != null) {
+            manager.setPrimaryClip(ClipData.newPlainText("Ark Upload diagnostics", text));
+            Toast.makeText(this, "已复制错误信息", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static final class Prepared {
+        File file;
+        String mime;
+    }
+
+    private static final class HttpStatusError extends IOException {
+        final int code;
+
+        HttpStatusError(int code, String message) {
+            super(message);
+            this.code = code;
         }
     }
 

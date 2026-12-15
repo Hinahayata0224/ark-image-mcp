@@ -24,12 +24,21 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build debug APK
-        run: gradle -p android :app:assembleDebug --no-daemon --stacktrace
+      - name: Decode signing keystore
+        env:
+          ARK_KEYSTORE_B64: ${{ secrets.ARK_KEYSTORE_B64 }}
+        run: echo "$ARK_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/arkupload.p12"
+
+      - name: Build release APK
+        env:
+          ARK_KEYSTORE_FILE: ${{ runner.temp }}/arkupload.p12
+          ARK_KEYSTORE_PASSWORD: ${{ secrets.ARK_KEYSTORE_PASSWORD }}
+          ARK_KEY_ALIAS: ${{ secrets.ARK_KEY_ALIAS }}
+        run: gradle -p android :app:assembleRelease --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ark-upload-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
