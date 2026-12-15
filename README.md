@@ -325,6 +325,14 @@ is just several tool calls, and verification is one `inspect_image` call.
    The PWA routes are `/manifest.webmanifest`, `/icon-192.png`, `/icon-512.png`, `/sw.js`
    and `/share` (multipart). They all accept `ARK_UPLOAD_TOKEN`, never the MCP endpoint.
    Share targets are a Chrome-on-Android feature (not iOS Safari).
+
+   **Native Android upload app (optional):** `android/` is a small upload-only app called
+   **Ark 上传**. It has no dependency on Chatbox or MCP: configure the server URL and
+   `ARK_UPLOAD_TOKEN` (the upload page on Android shows a link that pre-fills both via the
+   `arkupload://setup` deep link), then either pick images in the app or share them from the
+   gallery through the Android share sheet. It uploads with `POST /upload` and shows the
+   result. Build it with `gradle -p android :app:assembleDebug`; the **Android APK** workflow
+   also builds it on demand and uploads the debug APK as an artifact.
 1. **A public http(s) URL** — pass it straight in `images`.
 2. **`ark_upload_image(data=<base64>)`** — carries bytes over the MCP connection; use
    `upload_id`/`index`/`total` chunks when one call cannot hold the payload. Slices may arrive

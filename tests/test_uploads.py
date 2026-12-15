@@ -298,6 +298,8 @@ def test_upload_page_exposes_pwa_hooks(monkeypatch):
     assert "serviceWorker" in body
     assert "/sw.js?token=" in body
     assert "用刚上传的图" in body
+    assert "arkupload://setup" in body
+    assert "appConfigLink" in body
     assert "__TOKEN_URL__" not in body
 
 

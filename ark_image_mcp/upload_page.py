@@ -50,6 +50,7 @@ UPLOAD_PAGE = """<!doctype html>
 <p class="sub">选一张照片传到这里，然后回到 Chatbox 说「用刚上传的图」。</p>
 
 <p class="hint" id="installHint" hidden>想更快：在浏览器菜单里选「安装应用 / 添加到主屏幕」，以后在相册里点「分享」→「上传图片」就能直接传，不用打开网页选文件。</p>
+<p class="hint" id="appConfig" hidden><a id="appConfigLink" href="#" style="color:#7fb0ff">已安装 Ark 上传 App？点这里自动填入服务器地址和 Token</a></p>
 
 <label class="drop" id="drop">
   <input type="file" id="file" accept="image/*">
@@ -242,6 +243,13 @@ if (params.get('uploaded')) {
 // Make the page installable and show the "add to home screen" hint on phones.
 if (!window.matchMedia || !window.matchMedia('(display-mode: standalone)').matches) {
   document.getElementById('installHint').hidden = false;
+}
+// Hand the server URL + upload token to the optional Ark 上传 Android app.
+if (/Android/i.test(navigator.userAgent)) {
+  document.getElementById('appConfig').hidden = false;
+  document.getElementById('appConfigLink').href =
+    'arkupload://setup?server=' + encodeURIComponent(location.origin) +
+    '&token=' + encodeURIComponent(TOKEN);
 }
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js?token=' + encodeURIComponent(TOKEN), { scope: '/' })
