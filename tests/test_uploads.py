@@ -240,3 +240,124 @@ def test_instructions_describe_the_phone_upload_flow():
 def test_upload_rgba_png_extension():
     png = _png_bytes()
     assert uploads.store_image_bytes(png, "x.jpg")["path"].endswith(".png")
+
+
+# ---------- PWA: manifest, icons, service worker, share target ----------
+
+class _QueryReq:
+    def __init__(self, token="tok-1"):
+        self.query_params = {"token": token}
+
+
+def test_manifest_declares_share_target(monkeypatch):
+    monkeypatch.setattr(config, "ARK_UPLOAD_TOKEN", "tok-1")
+    resp = asyncio.run(upload_web.handle_manifest(_QueryReq("tok-1")))
+    assert resp.status_code == 200
+    m = json.loads(resp.body)
+    assert m["display"] == "standalone"
+    assert m["scope"] == "/"
+    assert m["start_url"] == "/upload?token=tok-1"
+    assert len(m["icons"]) == 2
+    st = m["share_target"]
+    assert st["action"] == "/share?token=tok-1"
+    assert st["method"] == "POST"
+    assert st["enctype"] == "multipart/form-data"
+    assert st["params"]["files"][0]["accept"] == ["image/*"]
+
+
+def test_manifest_without_token_omits_query(monkeypatch):
+    monkeypatch.setattr(config, "ARK_UPLOAD_TOKEN", "")
+    monkeypatch.setattr(config, "ARK_MCP_TOKEN", "")
+    m = json.loads(asyncio.run(upload_web.handle_manifest(_QueryReq(""))).body)
+    assert m["start_url"] == "/upload"
+    assert m["share_target"]["action"] == "/share"
+
+
+def test_icon_endpoints_return_expected_pngs():
+    for handler, size in ((upload_web.handle_icon_192, 192),
+                          (upload_web.handle_icon_512, 512)):
+        resp = asyncio.run(handler(None))
+        assert resp.status_code == 200
+        img = Image.open(io.BytesIO(resp.body))
+        assert img.format == "PNG"
+        assert img.size == (size, size)
+
+
+def test_service_worker_is_passthrough_js():
+    resp = asyncio.run(upload_web.handle_service_worker(None))
+    assert resp.status_code == 200
+    assert b"fetch" in resp.body
+    assert b"skipWaiting" in resp.body
+
+
+def test_upload_page_exposes_pwa_hooks(monkeypatch):
+    monkeypatch.setattr(config, "ARK_UPLOAD_TOKEN", "page-token")
+    body = asyncio.run(upload_web.handle_upload_page(_Req())).body.decode()
+    assert 'rel="manifest"' in body
+    assert "/manifest.webmanifest?token=page-token" in body
+    assert "serviceWorker" in body
+    assert "/sw.js?token=" in body
+    assert "用刚上传的图" in body
+    assert "__TOKEN_URL__" not in body
+
+
+def test_share_target_stores_file_and_redirects(tmp_path, monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(config, "ARK_INPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "ARK_UPLOAD_TOKEN", "tok-1")
+    app = Starlette(routes=[Route("/share", upload_web.handle_share,
+                                 methods=["GET", "POST"])])
+    client = TestClient(app)
+    r = client.post("/share?token=tok-1",
+                    files={"files": ("bird.jpg", _jpeg_bytes(), "image/jpeg")},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/upload?token=tok-1&uploaded=1"
+    files = uploads.recent_uploads(5)
+    assert len(files) == 1
+    assert files[0]["filename"].endswith(".jpg")
+
+
+def test_share_target_rejects_missing_file():
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    app = Starlette(routes=[Route("/share", upload_web.handle_share,
+                                 methods=["GET", "POST"])])
+    client = TestClient(app)
+    r = client.post("/share?token=tok-1", data={"title": "no photo"},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert "没有收到图片" in r.text
+
+
+def test_share_target_rejects_oversized_file(monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(config, "ARK_MAX_UPLOAD_MB", 1)
+    app = Starlette(routes=[Route("/share", upload_web.handle_share,
+                                 methods=["GET", "POST"])])
+    r = TestClient(app).post(
+        "/share",
+        files={"files": ("big.jpg", b"x" * (1024 * 1024 + 10), "image/jpeg")},
+        follow_redirects=False)
+    assert r.status_code == 413
+    assert "超过" in r.text
+
+
+def test_share_target_get_redirects_to_upload_page():
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    app = Starlette(routes=[Route("/share", upload_web.handle_share,
+                                 methods=["GET", "POST"])])
+    r = TestClient(app).get("/share?token=tok-1", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/upload?token=tok-1"

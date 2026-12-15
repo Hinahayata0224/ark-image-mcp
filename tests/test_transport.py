@@ -122,3 +122,41 @@ def test_instructions_are_concise_and_mention_key_flows():
     assert "ark_job_status" in text
     assert "NEVER CALL TOOLS CONCURRENTLY" not in text
     assert "ark_edit_image" not in text  # old per-scenario tools were merged
+
+
+def test_upload_token_covers_pwa_assets_and_share():
+    mw = BearerAuthMiddleware(None, "main", "upload")
+    for path in ("/upload", "/recent", "/share", "/manifest.webmanifest",
+                 "/icon-192.png", "/icon-512.png", "/sw.js"):
+        assert "upload" in mw._accepted(path)
+        assert "main" in mw._accepted(path)
+    assert "upload" not in mw._accepted("/mcp")
+    assert "upload" not in mw._accepted("/health")
+
+
+def test_pwa_routes_reachable_with_upload_token(monkeypatch, tmp_path):
+    import io
+
+    from PIL import Image
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(config, "ARK_INPUT_DIR", str(tmp_path))
+    app = server.mcp.http_app(path="/mcp", transport="http", stateless_http=True,
+                              host_origin_protection=False)
+    wrapped = BearerAuthMiddleware(app, "main-token", "upload-token")
+
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), (10, 20, 30)).save(buf, format="JPEG")
+
+    with TestClient(wrapped) as client:
+        assert client.get("/manifest.webmanifest?token=upload-token").status_code == 200
+        assert client.get("/icon-192.png?token=upload-token").status_code == 200
+        assert client.get("/sw.js?token=upload-token").status_code == 200
+        shared = client.post(
+            "/share?token=upload-token",
+            files={"files": ("bird.jpg", buf.getvalue(), "image/jpeg")},
+            follow_redirects=False)
+        assert shared.status_code == 303
+        assert "uploaded=1" in shared.headers["location"]
+        # Still cannot reach tool calls with the narrow token.
+        assert client.post("/mcp?token=upload-token").status_code == 401

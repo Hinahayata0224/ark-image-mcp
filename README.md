@@ -314,6 +314,17 @@ is just several tool calls, and verification is one `inspect_image` call.
    path with a copy button and lists recent uploads. Then call `ark_recent_uploads()` and pass
    `files[0].path` inside the `images` list. This is the flow the server instructions suggest
    first.
+
+   **Install it as an app (Android) to skip the browser entirely:** the page is a PWA. In
+   Chrome, open it once, then menu → *Install app* / *Add to Home screen*. After that, the
+   Android share sheet lists **上传图片**: from the gallery pick a photo → Share → 上传图片 —
+   the photo is posted to `POST /share`, saved in the input directory, and the page opens on
+   「已收到分享的图片 ✓」. Go back to Chatbox and say 「用刚上传的图」; the model calls
+   `ark_recent_uploads()` and picks `files[0].path` itself — nothing to copy or paste.
+
+   The PWA routes are `/manifest.webmanifest`, `/icon-192.png`, `/icon-512.png`, `/sw.js`
+   and `/share` (multipart). They all accept `ARK_UPLOAD_TOKEN`, never the MCP endpoint.
+   Share targets are a Chrome-on-Android feature (not iOS Safari).
 1. **A public http(s) URL** — pass it straight in `images`.
 2. **`ark_upload_image(data=<base64>)`** — carries bytes over the MCP connection; use
    `upload_id`/`index`/`total` chunks when one call cannot hold the payload. Slices may arrive
@@ -328,7 +339,8 @@ is just several tool calls, and verification is one `inspect_image` call.
    ```
 
    The body must decode as JPEG/PNG/WebP/GIF/BMP; the extension comes from the detected
-   format. `ARK_UPLOAD_TOKEN` authorizes only `/upload` and `/recent`, never tool calls.
+   format. `ARK_UPLOAD_TOKEN` authorizes only the upload surface (`/upload`,
+   `/recent`, `/share` and the PWA assets), never tool calls.
 4. **`data:` / `b64:` payload** — inline in a tool argument; only sensible below ~100 KB.
 
 Relative paths are rejected with a message listing these options.

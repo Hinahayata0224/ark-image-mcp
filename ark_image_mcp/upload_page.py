@@ -4,6 +4,9 @@ UPLOAD_PAGE = """<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#15171c">
+<link rel="manifest" href="/manifest.webmanifest?token=__TOKEN_URL__">
+<link rel="icon" type="image/png" href="/icon-192.png?token=__TOKEN_URL__">
 <title>上传图片 · ark-image</title>
 <style>
  :root { color-scheme: dark; }
@@ -44,7 +47,9 @@ UPLOAD_PAGE = """<!doctype html>
                   padding:7px 12px; font-size:13px; background:#2a3242; }
 </style></head><body>
 <h1>上传图片</h1>
-<p class="sub">选一张照片传到这里，然后把它给的路径发进对话。</p>
+<p class="sub">选一张照片传到这里，然后回到 Chatbox 说「用刚上传的图」。</p>
+
+<p class="hint" id="installHint" hidden>想更快：在浏览器菜单里选「安装应用 / 添加到主屏幕」，以后在相册里点「分享」→「上传图片」就能直接传，不用打开网页选文件。</p>
 
 <label class="drop" id="drop">
   <input type="file" id="file" accept="image/*">
@@ -82,6 +87,7 @@ fileInput.addEventListener('change', () => {
   pick.textContent = f.name + '  (' + fmtSize(f.size) + ')';
   drop.classList.add('has');
   go.disabled = false;
+  uploadFile(f);                 // auto-upload: one tap instead of two
 });
 
 function show(html, cls) {
@@ -172,8 +178,16 @@ document.addEventListener('click', (ev) => {
   copyFrom(el);
 });
 
-go.addEventListener('click', async () => {
-  const f = fileInput.files[0];
+function successHtml(path) {
+  return '<b>上传成功 ✓</b>' +
+    '<div class="hint" style="margin-top:8px;font-size:14px;color:#cfe8d8">' +
+    '回到 Chatbox，直接说：<b>用刚上传的图，把它……</b></div>' +
+    '<div class="path" data-path="' + esc(path) + '">' + esc(path) + '</div>' +
+    '<button class="copy" data-path="' + esc(path) + '">复制路径</button>' +
+    '<div class="hint">按钮没反应就长按路径手动复制。助手会自动取最新上传的那张。</div>';
+}
+
+async function uploadFile(f) {
   if (!f) return;
   go.disabled = true;
   go.textContent = '上传中…';
@@ -186,10 +200,7 @@ go.addEventListener('click', async () => {
     });
     const j = await r.json();
     if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
-    show('<b>上传成功</b>' +
-         '<div class="path" data-path="' + esc(j.path) + '">' + esc(j.path) + '</div>' +
-         '<button class="copy" data-path="' + esc(j.path) + '">复制路径</button>' +
-         '<div class="hint">按钮没反应就长按上面的路径手动复制。</div>', 'ok');
+    show(successHtml(j.path), 'ok');
     loadRecent();
   } catch (e) {
     show('上传失败：' + e.message, 'err');
@@ -197,7 +208,9 @@ go.addEventListener('click', async () => {
     go.disabled = false;
     go.textContent = '上传';
   }
-});
+}
+
+go.addEventListener('click', () => uploadFile(fileInput.files[0]));
 
 async function loadRecent() {
   try {
@@ -217,6 +230,25 @@ async function loadRecent() {
     ).join('');
   } catch (e) {}
 }
+
+// After an Android share-target upload we arrive here with ?uploaded=N.
+const params = new URLSearchParams(location.search);
+if (params.get('uploaded')) {
+  show('<b>已收到分享的图片 ✓</b>' +
+    '<div class="hint" style="margin-top:8px;font-size:14px;color:#cfe8d8">' +
+    '回到 Chatbox，直接说：<b>用刚上传的图，把它……</b></div>', 'ok');
+}
+
+// Make the page installable and show the "add to home screen" hint on phones.
+if (!window.matchMedia || !window.matchMedia('(display-mode: standalone)').matches) {
+  document.getElementById('installHint').hidden = false;
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js?token=' + encodeURIComponent(TOKEN), { scope: '/' })
+    .catch(() => {});
+}
+
 loadRecent();
 </script>
-</body></html>"""
+</body></html>
+"""

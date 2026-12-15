@@ -13,9 +13,17 @@ class BearerAuthMiddleware:
     """Reject HTTP requests that do not carry an acceptable token.
 
     Tokens are matched per path: the MCP endpoint needs the main token, while
-    /upload and /recent also accept the narrower upload token (falling back to
-    the main token when no separate one is configured).
+    the upload page, its PWA assets and the share target also accept the
+    narrower upload token (falling back to the main token when no separate one
+    is configured).
     """
+
+    # Everything the phone upload page touches; the upload-only token is enough
+    # for these because they can only read/write files in the input directory.
+    _UPLOAD_PATHS = frozenset({
+        "/upload", "/recent", "/share",
+        "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/sw.js",
+    })
 
     def __init__(self, app, token: str, upload_token: str = "") -> None:
         self.app = app
@@ -24,7 +32,7 @@ class BearerAuthMiddleware:
 
     def _accepted(self, path: str) -> set:
         accepted = {t for t in (self.token,) if t}
-        if path.rstrip("/") in ("/upload", "/recent"):
+        if path.rstrip("/") in self._UPLOAD_PATHS:
             accepted.add(self.upload_token or self.token)
             accepted.discard("")
         return accepted
