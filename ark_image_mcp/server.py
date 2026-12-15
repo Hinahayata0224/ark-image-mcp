@@ -8,7 +8,9 @@ header or query, auto-deferred jobs and Markdown-ready hosted image links.
 
 import json
 import os
+import re
 import tempfile
+import time
 from typing import Optional
 
 from fastmcp import FastMCP
@@ -136,6 +138,49 @@ RECENT_OUTPUT_SCHEMA = {
     "required": ["ok"],
 }
 
+CHARACTER_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "identity_profile": {"type": "string"},
+        "anchor_index": {"type": "integer"},
+        "templates": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "preset": {"type": "string"},
+                    "ref": {"type": "string"},
+                    "markdown": {"type": "array", "items": {"type": "string"}},
+                    "share_urls": {"type": "array", "items": {"type": "string"}},
+                    "error": {"type": "string"},
+                },
+            },
+        },
+        "total": {"type": "integer"},
+        "model": {"type": "string"},
+        "size": {"type": "string"},
+        "markdown": {"type": "array", "items": {"type": "string"}},
+        "share_urls": {"type": "array", "items": {"type": "string"}},
+        "notes": {"type": "array", "items": {"type": "string"}},
+        **_JOB_FIELDS,
+    },
+    "required": ["ok"],
+}
+
+CHARACTER_PRESETS = [
+    ("正面半身像", "front_half",
+     "正面朝向镜头，构图裁到腰部（上半身完整入画），双臂自然垂放或自然摆放，左右手臂都不被切出画面"),
+    ("四十五度侧面半身像", "side45_half",
+     "四十五度侧面朝向镜头，构图裁到腰部（上半身完整入画），双臂自然垂放或自然摆放，左右手臂都不被切出画面"),
+    ("正面微笑半身像", "front_smile",
+     "正面朝向镜头自然微笑，构图裁到腰部（上半身完整入画），双臂自然垂放或自然摆放，左右手臂都不被切出画面"),
+    ("四十五度侧面微笑半身像", "side45_smile",
+     "四十五度侧面朝向镜头自然微笑，构图裁到腰部（上半身完整入画），双臂自然垂放或自然摆放，左右手臂都不被切出画面"),
+    ("正面全身像", "full_body",
+     "正面朝向镜头全身入画，自然站姿，双臂自然垂放，手臂完整不被切出画面"),
+]
+
 
 # ---------------------------------------------------------------------------
 # Instructions
@@ -152,13 +197,20 @@ def _build_instructions() -> str:
         "inputs. Refer to images as 图1, 图2... in the prompt. For an edit, put the image to edit "
         "first and be explicit about what changes and what must stay. For a revision, pass the previous "
         "result as image 1 and the original as image 2, and give only the issues to fix. For a portrait, "
-        "pass the identity template as image 1 and the style reference as image 2, and state which parts "
+        "pass the character template as image 1 and the style reference as image 2, and state which parts "
         "come from each. region='[x1,y1,x2,y2]' (0-1000) restricts an edit to that box via Seedream's "
         "<bbox> prompt tag.\n"
+        "- create_character(images, count=3, size='1024x1536', model?): build a reusable character from "
+        "1-10 photos of one person. The vision model extracts an identity profile and picks the best "
+        "anchor photo; Seedream then makes up to 5 standard templates (front/side half-body, smiles, "
+        "full body; use count for how many). Returns identity_profile + template refs (`upload:...`) and "
+        "Markdown/share links. Use it when the user asks to create a character, 人物模板, or 角色; reuse a "
+        "template ref as image 1 for later portraits.\n"
         "- inspect_image(images, question, max_tokens?): ask a vision model about 1-5 images "
         "(describe, locate, compare/verify, scene or identity profile). Put ALL sub-questions in ONE "
         "call; each call takes 30-70 s, so a second call is expensive.\n"
-        "SLOW CALLS OVER HTTP: generate_image and inspect_image return {ok:true, job_id, status:'running'} "
+        "SLOW CALLS OVER HTTP: generate_image, inspect_image and create_character return {ok:true, job_id, "
+        "status:'running'} "
         "immediately; poll ark_job_status(job_id, wait_seconds=25) until status is 'ok' or 'error', then "
         "read `result`. Use one long poll (25 s), not many short ones. This is normal, not a failure. "
         "Over stdio they return the real result directly.\n"
@@ -381,6 +433,211 @@ def inspect_image_core(images=None, question: str = "", max_tokens: int = 1600) 
     return {"ok": True, "answer": (answer or "").strip(), "model": config.ARK_VISION_MODEL}
 
 
+def _parse_json_object(text) -> dict:
+    """Extract the first-{...last-} JSON object from a model answer."""
+    if not isinstance(text, str):
+        return {}
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        value = json.loads(text[start:end + 1])
+        return value if isinstance(value, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _sample_indices(count: int, limit: int) -> list:
+    if count <= limit:
+        return list(range(count))
+    step = count / float(limit)
+    return [int(i * step) for i in range(limit)]
+
+
+def _parse_anchor(value) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        match = re.search(r"\d+", value)
+        if match:
+            return int(match.group(0))
+    return None
+
+
+def _character_profile_question(count: int) -> str:
+    return (
+        f"下面是同一个人的 {count} 张照片。请只输出一个 JSON 对象："
+        '{"profile": "...", "anchor": 1}\n'
+        "1) profile: 用中文精炼描述此人的身份特征（约 200-400 字）：脸型、眼型/眼距、眉形、鼻型、"
+        "嘴唇、下颌、发型发色、肤色、体态/肩型，以及标志性特征（痣、酒窝等）。如果有多张照片，"
+        "综合共有的身份特征并补充独有细节。\n"
+        f"2) anchor: 从这 {count} 张照片中选出最适合作为身份锚点的一张，返回 1 开始的序号"
+        "（正面朝向镜头、面部清晰、光线好、表情自然、无遮挡）。\n"
+        "不要输出 JSON 以外的内容。"
+    )
+
+
+def _character_template_prompt(desc: str, pose: str, profile: str, num_refs: int) -> str:
+    if num_refs > 1:
+        role = ("图1 是身份锚点照片；图2 起是同一个人的其他参考照片，用于补充五官、发型和体态细节。")
+    else:
+        role = "图1 是身份锚点照片。"
+    return (
+        f"生成一张{desc}：{pose}。\n"
+        f"{role}\n"
+        "只保留人物的面部与体态身份特征，严格按身份画像还原脸型、五官、发型、肤色与体态；"
+        "忽略参考照片里的服装、背景、光线和色调。\n"
+        "整体要像自然生活照，不要证件照：背景为柔和素色的室内或虚化自然光环境（无文字、图案或 logo）；"
+        "穿着简约的自然色系便装（无图案无 logo，不要西装或制服）；表情自然放松。\n"
+        f"身份画像：{profile[:1500]}"
+    )
+
+
+def create_character_core(images=None, count: int = 3, size: str = "1024x1536",
+                          model: Optional[str] = None) -> dict:
+    """Build a reusable character: identity profile + anchor + template images."""
+    if not config.ARK_API_KEY:
+        return _error_payload("config", "ARK_API_KEY environment variable is not set.")
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = 0
+    if not 1 <= count <= len(CHARACTER_PRESETS):
+        return _error_payload(
+            "invalid_argument", f"count must be between 1 and {len(CHARACTER_PRESETS)}.")
+    if not media.is_valid_size(size):
+        return _error_payload(
+            "invalid_argument",
+            f"invalid size '{size}'. Valid options: square presets 1K/1.5K/2K/4K "
+            f"or WIDTHxHEIGHT with each side 512-4096.")
+
+    try:
+        sources = _resolve_image_refs(images)
+    except ValueError as e:
+        return _error_payload("invalid_argument", str(e))
+    if not sources:
+        return _error_payload("invalid_argument", "images must contain at least one photo.")
+
+    notes = []
+    ref_limit = max(1, int(config.ARK_MAX_REF_IMAGES))
+    if len(sources) > ref_limit:
+        notes.append(
+            f"Too many photos ({len(sources)}); using the first {ref_limit} "
+            f"(ARK_MAX_REF_IMAGES={ref_limit}).")
+        sources = sources[:ref_limit]
+
+    vision_limit = max(1, int(config.ARK_MAX_VISION_IMAGES))
+    sample_indices = _sample_indices(len(sources), vision_limit)
+    sampled = [sources[i] for i in sample_indices]
+    if len(sample_indices) < len(sources):
+        notes.append(
+            f"Identity profile used {len(sampled)} uniformly sampled photos out of {len(sources)}; "
+            "all photos are still sent to Seedream.")
+    try:
+        uris = media.load_vision_uris(sampled)
+    except Exception as e:  # noqa: BLE001
+        return _error_payload("load", str(e))
+    try:
+        answer = ark_api.chat_with_images(
+            _character_profile_question(len(sampled)), uris, max_tokens=900)
+    except Exception as e:  # noqa: BLE001
+        return _error_payload("api", f"identity profile failed: {e}")
+
+    parsed = _parse_json_object(answer)
+    profile = str(parsed.get("profile") or "").strip()
+    if not profile:
+        profile = (answer or "").strip()
+    if not profile:
+        return _error_payload("api", "the vision model returned no identity profile")
+    anchor_local = _parse_anchor(parsed.get("anchor"))
+    if anchor_local is None or not 1 <= anchor_local <= len(sampled):
+        anchor_local = 1
+        notes.append("The vision model did not return a valid anchor index; using the first photo.")
+    anchor_index = sample_indices[anchor_local - 1]
+    anchor_source = sources[anchor_index]
+    ordered_sources = [anchor_source] + [
+        src for i, src in enumerate(sources) if i != anchor_index]
+
+    try:
+        refs = media.prepare_reference_images(ordered_sources, notes)
+    except Exception as e:  # noqa: BLE001
+        return _error_payload("load", str(e))
+    if not refs:
+        return _error_payload("load", "no reference images could be prepared.")
+
+    upload_dir = uploads.input_dir()
+    selected_model = _pick_model(model)
+    templates = []
+    all_markdown = []
+    all_share_urls = []
+    for desc, slug, pose in CHARACTER_PRESETS[:count]:
+        prompt = _character_template_prompt(desc, pose, profile, len(refs))
+        payload = {
+            "model": selected_model,
+            "prompt": prompt,
+            "response_format": "url",
+            "size": size,
+            "watermark": False,
+        }
+        payload["image"] = refs[0] if len(refs) == 1 else refs
+        template_notes = []
+        try:
+            out = ark_api.generate_images(
+                payload, upload_dir, template_notes, {"prompt": prompt})
+        except Exception as e:  # noqa: BLE001
+            out = {"ok": False, "error": str(e)}
+        notes.extend(template_notes)
+        if out.get("ok") and out.get("files"):
+            source_file = out["files"][0]
+            ext = os.path.splitext(source_file)[1] or ".jpg"
+            new_name = f"character_{slug}_{int(time.time() * 1000)}{ext}"
+            new_path = os.path.join(upload_dir, new_name)
+            try:
+                os.replace(source_file, new_path)
+                ref = uploads.make_ref(new_name)
+            except OSError:
+                ref = uploads.make_ref(os.path.basename(source_file))
+            entry = {"preset": desc, "ref": ref}
+            md = out.get("markdown") or []
+            if md:
+                entry["markdown"] = md
+                all_markdown.extend(md)
+            share = out.get("share_urls") or []
+            if share:
+                entry["share_urls"] = share
+                all_share_urls.extend(share)
+            templates.append(entry)
+        else:
+            reason = out.get("error") or "image generation failed"
+            logger.warning("Character template %s failed: %s", desc, reason)
+            templates.append({"preset": desc, "error": str(reason)[:500]})
+
+    created = sum(1 for entry in templates if entry.get("ref"))
+    if created == 0:
+        return {"ok": False, "error_type": "api",
+                "error": "all template generations failed; see templates for details",
+                "templates": templates}
+    result = {
+        "ok": True,
+        "identity_profile": profile[:2500],
+        "anchor_index": anchor_index + 1,
+        "templates": templates,
+        "total": len(templates),
+        "model": selected_model,
+        "size": size,
+    }
+    if all_markdown:
+        result["markdown"] = all_markdown
+    if all_share_urls:
+        result["share_urls"] = all_share_urls
+    if notes:
+        result["notes"] = notes
+    return result
+
+
 # ---------------------------------------------------------------------------
 # MCP tools
 # ---------------------------------------------------------------------------
@@ -482,6 +739,45 @@ def inspect_image(
     if handle is not None:
         return _job_handle_result(handle, INSPECT_OUTPUT_SCHEMA)
     return _inspect_result(inspect_image_core(**args))
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Create a reusable character from photos",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    output_schema=CHARACTER_OUTPUT_SCHEMA,
+)
+def create_character(
+    images: list[str] | str,
+    count: int = 3,
+    size: str = "1024x1536",
+    model: Optional[str] = None,
+) -> ToolResult:
+    """Create a reusable character from photos of one person.
+
+    Server-side two-stage flow: the vision model extracts an identity profile
+    and picks the best anchor photo; Seedream then generates `count` standard
+    templates with a neutral background and plain clothing. Template order:
+    1 front half-body, 2 45-degree side half-body, 3 front smile, 4 45-degree
+    smile, 5 full body. Returns the identity profile and template refs
+    (`upload:...`) plus Markdown/share links. Use a template ref as image 1 and
+    a style reference as image 2 in generate_image for portraits. Photos may be
+    upload refs, local paths, public URLs or data URIs (up to
+    ARK_MAX_REF_IMAGES; the vision profile samples at most
+    ARK_MAX_VISION_IMAGES of them, while Seedream still receives all).
+
+    Over HTTP this takes 1-3 minutes and returns a job handle; poll
+    ark_job_status with wait_seconds=25.
+    """
+    args = {"images": images, "count": count, "size": size, "model": model}
+    handle = jobs.maybe_defer("create_character", create_character_core, args)
+    if handle is not None:
+        return _job_handle_result(handle, CHARACTER_OUTPUT_SCHEMA)
+    return _simple_result(create_character_core(**args), CHARACTER_OUTPUT_SCHEMA)
 
 
 @mcp.tool(

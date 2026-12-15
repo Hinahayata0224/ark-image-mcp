@@ -232,8 +232,9 @@ def test_tool_surface_and_annotations():
             return await client.list_tools()
 
     tools = {t.name: t for t in asyncio.run(run())}
-    assert set(tools) == {"generate_image", "inspect_image", "ark_job_status",
-                          "ark_show_image", "ark_upload_image", "ark_recent_uploads"}
+    assert set(tools) == {"generate_image", "inspect_image", "create_character",
+                          "ark_job_status", "ark_show_image", "ark_upload_image",
+                          "ark_recent_uploads"}
     assert all(t.output_schema is not None for t in tools.values())
     gen = tools["generate_image"]
     assert gen.output_schema is not None

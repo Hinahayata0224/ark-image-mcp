@@ -6,6 +6,8 @@ plus a vision helper for text-only agents.
 - **One generation tool** (`generate_image`) covers text-to-image, instruction-based editing,
   multi-image fusion, revisions and portraits. Seedream receives the prompt **and every
   reference image directly** — there is no intermediate vision-model prompt rewrite.
+- **Character creation** (`create_character`): from photos of one person, the server extracts
+  an identity profile, picks an anchor photo and generates reusable character templates.
 - **One vision tool** (`inspect_image`) asks a vision model about 1–5 images (describe,
   locate, compare/verify, scene or identity profiles).
 - **Chatbox/phone friendly**: streamable HTTP, a browser upload page, a static bearer token
@@ -82,11 +84,12 @@ read `.env` files.
 | Tool | Purpose |
 |---|---|
 | `generate_image` | Text-to-image / edit / multi-image fusion / revision / portrait |
+| `create_character` | Photos → identity profile + anchor + standard character templates |
 | `inspect_image` | Ask a vision model about 1–5 images |
 | `ark_job_status` | Poll an HTTP background job |
 | `ark_upload_image` | Send client-only image bytes over MCP (single or chunked base64) |
 | `ark_recent_uploads` | List recent uploads (for the phone upload page flow) |
-| `ark_show_image` | Markdown link (Chatbox) or native image block fallback |
+| `ark_show_image` | Return a Markdown image line (Chatbox/phone display) |
 
 ### `generate_image`
 
@@ -94,9 +97,10 @@ read `.env` files.
 generate_image(prompt, images?, size="2K", model?, region?, watermark=false, output_dir?)
 ```
 
-- `images`: ordered list of local paths, public http(s) URLs or `data:`/`b64:` payloads.
-  Up to 10 by default. Refer to them as **图1, 图2…** in the prompt. URLs are passed to Ark
-  as-is; local files are normalized (EXIF orientation, >5000px halved) and sent as data URIs.
+- `images`: ordered list of upload refs (`upload:...`), local paths, public http(s) URLs or
+  `data:`/`b64:` payloads. Up to 10 by default. Refer to them as **图1, 图2…** in the prompt.
+  URLs are passed to Ark as-is; local files are normalized (EXIF orientation, >5000px halved)
+  and sent as data URIs.
 - `size`: `1K`, `1.5K`, `2K`, `4K`, or `WIDTHxHEIGHT` each side 512–4096 with area ≥ 921600.
 - `model`: optional override; otherwise `ARK_MODEL` (or `ARK_COORD_MODEL` for `region`).
 - `region`: `"[x1,y1,x2,y2]"` in 0–1000 coordinates. It is converted into Seedream's
@@ -138,9 +142,9 @@ about 300 Chinese characters / 600 English words tend to lose details.
 inspect_image(images, question, max_tokens=1600)
 ```
 
-`images` is 1–5 images (paths, URLs or data URIs). The answer is plain text; structured
-content also carries `{"ok": true, "answer": ...}`. Ask for JSON explicitly when you need
-machine-readable output.
+`images` is 1–5 images (upload refs, paths, URLs or data URIs). The answer is plain text;
+structured content also carries `{"ok": true, "answer": ...}`. Ask for JSON explicitly when
+you need machine-readable output. Put all sub-questions in one call: each call takes 30–70 s.
 
 ```text
 inspect_image(images=["orig.jpg", "edited.jpg"],
@@ -151,17 +155,39 @@ inspect_image(images=["photo.jpg"], question="返回图中杯子的 [x1,y1,x2,y2
 inspect_image(images=["a.jpg", "b.jpg"], question="提取两人的身份特征并分别描述")
 ```
 
-### Identity templates (no dedicated tool)
+### `create_character`
 
-1. `inspect_image(images=photos, question="提取这个人的身份特征（脸型、五官、发型、体态），并指出最适合做正面参考的照片；输出 JSON")`
-2. For each preset (front half-body, 45° half-body, smiling, full body), call
-   `generate_image` with `images=[anchor, ...other photos]`, the identity profile in the
-   prompt, a plain outfit/background request and `size="1024x1536"`.
-3. Review the templates, keep the best 2–4, and reuse one as image 1 together with a style
-   reference in `generate_image` for portraits.
+```text
+create_character(images, count=3, size="1024x1536", model?)
+```
 
-This is reference-based identity distillation, not a trained LoRA; extreme pose changes
-degrade fidelity.
+One server-side flow: the vision model extracts an identity profile and picks the best anchor
+photo; Seedream then generates up to 5 standard templates with a neutral background and plain
+clothing. Template order: `count=1` front half-body, `2` 45° side half-body, `3` front smile,
+`4` 45° smile, `5` full body.
+
+- `images`: 1–10 photos of one person (upload refs, paths, URLs or data URIs). The profile
+  samples at most `ARK_MAX_VISION_IMAGES` (5) photos for the vision step; all photos are still
+  sent to Seedream.
+- Returns `identity_profile`, `anchor_index`, and `templates`: each has a `preset`, a reusable
+  `upload:...` ref, plus `markdown`/`share_urls` when image hosting is configured.
+- Over HTTP it takes 1–3 minutes and returns a job handle; poll `ark_job_status` with
+  `wait_seconds=25`.
+
+```text
+create_character(images=["upload:input_ab12.jpg", "upload:input_cd34.jpg"], count=3)
+# -> identity_profile, anchor_index, templates[0].ref = "upload:character_front_half_....jpg"
+
+# Reuse: image1 = character template, image2 = style reference
+generate_image(
+  prompt="图1 中人物的脸与身份必须保持；图2 的姿势、服装、场景与光线作为参考；不要照搬图2的脸。",
+  images=["upload:character_front_half_....jpg", "C:/refs/style.jpg"])
+```
+
+Review the templates and keep the best 2–4 as character templates. This is reference-based
+identity distillation, not a trained LoRA; extreme pose changes degrade fidelity. You can still
+build the same flow manually with `inspect_image` + `generate_image` if you prefer different
+presets.
 
 ### Jobs, uploads and display
 
@@ -195,15 +221,16 @@ included). With hosting configured: `share_urls`, `markdown`, `hosting`. Failure
 `{"ok": false, "error_type": "config|invalid_argument|load|api", "error": "..."}`. Errors are
 returned as tool results (the model sees `ok: false`); they are not MCP protocol errors.
 
-`generate_image`, `inspect_image` and `ark_job_status` advertise output schemas and return
-`structuredContent` matching them; their text content is the JSON (or the plain answer for
-`inspect_image`).
+`generate_image`, `create_character`, `inspect_image` and `ark_job_status` advertise output
+schemas and return `structuredContent` matching them; their text content is the JSON (or the
+plain answer for `inspect_image`).
 
 ### Migration from 0.10
 
 | Removed | Use instead |
 |---|---|
-| `ark_generate_image`, `ark_edit_image`, `ark_revise_image`, `ark_portrait_from_ref`, `ark_generate_identity_templates` | `generate_image` |
+| `ark_generate_image`, `ark_edit_image`, `ark_revise_image`, `ark_portrait_from_ref` | `generate_image` |
+| `ark_generate_identity_templates` | `create_character` |
 | `ark_analyze_image`, `ark_locate_object`, `ark_verify_edit`, `ark_scene_profile` | `inspect_image` |
 | `ark_start_job`, `ark_start_pipeline` | removed; HTTP auto-defers automatically |
 | `ark_capture_screen` | removed (use your host's screenshot tool) |
