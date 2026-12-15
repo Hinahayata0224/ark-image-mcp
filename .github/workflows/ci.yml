@@ -27,7 +27,7 @@ jobs:
         run: uv sync
 
       - name: Compile check
-        run: uv run python -m py_compile server.py
+        run: uv run python -m compileall -q ark_image_mcp server.py uploader.py
 
       - name: Run tests (offline, no API calls)
         run: uv run pytest -v
@@ -42,7 +42,7 @@ jobs:
           proc = subprocess.Popen(
               [os.sys.executable, "server.py"],
               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-              env=env, text=True, bufsize=1)
+              env=env, text=True, encoding="utf-8", bufsize=1)
           def send(obj):
               proc.stdin.write(json.dumps(obj) + "\n"); proc.stdin.flush()
               return json.loads(proc.stdout.readline())
@@ -50,8 +50,13 @@ jobs:
               "protocolVersion":"2024-11-05","capabilities":{},
               "clientInfo":{"name":"ci","version":"0.1"}}})
           tools = send({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-          names = [t["name"] for t in tools["result"]["tools"]]
-          assert "ark_edit_image" in names and "ark_scene_profile" in names, names
-          print("smoke ok:", names)
+          names = {t["name"] for t in tools["result"]["tools"]}
+          expected = {"generate_image", "inspect_image", "ark_job_status",
+                      "ark_show_image", "ark_upload_image", "ark_recent_uploads"}
+          assert expected <= names, sorted(names)
+          recent = send({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+              "name":"ark_recent_uploads","arguments":{"limit":1}}})
+          assert "result" in recent and not recent["result"].get("isError"), recent
+          print("smoke ok:", sorted(names))
           proc.terminate()
           PY
